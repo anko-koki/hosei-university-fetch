@@ -9,6 +9,18 @@ import { runInit } from "../src/cli/init.mjs";
 import { runCoursesAdd, runCoursesInit } from "../src/cli/courses-cmd.mjs";
 import fs from "node:fs";
 import {
+  MCP_CLI_TOOL_MAP,
+  KNOWN_MCP_COMMANDS,
+  resolveMcpCommand,
+  readArgsFile,
+  readStringFlag,
+  parseBooleanFlag,
+  dispatchMcpParityCommand,
+  computeMcpCliExitCode,
+  stripPendingPath,
+  formatCliErrorPayload,
+} from "../src/cli/mcp-parity.mjs";
+import {
   listCourses,
   listItems,
   openManualLoginBrowser,
@@ -21,7 +33,14 @@ import {
   getDueItems,
   sweepDueText,
   getTimetable,
+  getSyllabusInfo,
+  searchSyllabus,
+  searchOpac,
+  getOpacItem,
+  listFacultyNews,
+  getFacultyNewsItem,
   diffTasks,
+  searchMaterials,
   getCourseUpdates,
   listHoppiiItems,
   getHoppiiItem,
@@ -37,6 +56,41 @@ import {
   LMS_SOURCES,
 } from "../src/index.mjs";
 
+const CLI_HANDLERS = {
+  getAuthStatus,
+  resolveCredentialBackend,
+  listCourses,
+  listItems,
+  resolveItems,
+  fetchItems,
+  getDueItems,
+  sweepDueText,
+  getTimetable,
+  getSyllabusInfo,
+  searchSyllabus,
+  searchOpac,
+  getOpacItem,
+  listFacultyNews,
+  getFacultyNewsItem,
+  diffTasks,
+  searchMaterials,
+  getCourseUpdates,
+  listHoppiiItems,
+  getHoppiiItem,
+};
+
+const POSITIONAL_REJECTING_MCP_TOOLS = new Set([
+  "get_syllabus_info",
+  "search_syllabus",
+  "search_opac",
+  "get_opac_item",
+  "list_faculty_news",
+  "get_faculty_news_item",
+  "search_materials",
+  "list_hoppii_items",
+  "get_hoppii_item",
+]);
+
 const BOOLEAN_FLAGS = new Set([
   "pretty",
   "headed",
@@ -46,6 +100,9 @@ const BOOLEAN_FLAGS = new Set([
   "force",
   "include-bundles",
   "no-body",
+  "include-body",
+  "include-loan-status",
+  "no-loan-status",
   "yes",
   "create-base-dir",
 ]);
@@ -63,26 +120,9 @@ const KNOWN_COMMANDS = new Set([
   "courses",
   "login",
   "browser-stop",
-  "auth-status",
   "auth-set",
   "auth-clear",
-  "list-courses",
-  "list_courses",
-  "list-items",
-  "list_items",
-  "resolve-items",
-  "resolve_items",
-  "fetch-items",
-  "fetch_items",
-  "get-due-items",
-  "sweep-due-text",
-  "get-timetable",
-  "get-course-updates",
-  "list-hoppii-items",
-  "list_hoppii_items",
-  "get-hoppii-item",
-  "get_hoppii_item",
-  "diff-tasks",
+  ...KNOWN_MCP_COMMANDS,
 ]);
 
 function parseArgs(argv) {
@@ -137,20 +177,8 @@ function parseArgs(argv) {
 }
 
 function printJson(obj, pretty = false) {
-  process.stdout.write(JSON.stringify(publicResult(obj), null, pretty ? 2 : 0) + "\n");
-}
-
-function parseBooleanFlag(value, flagName) {
-  if (value === undefined) return false;
-  if (value === true || value === false) return value;
-  if (typeof value === "string") {
-    const normalized = value.trim().toLowerCase();
-    if (normalized === "true" || normalized === "1") return true;
-    if (normalized === "false" || normalized === "0") return false;
-  }
-  throw new UniversityFetchError(
-    "INVALID_ARGUMENT",
-    `Flag "--${flagName}" must be a boolean (true/false/1/0 or bare flag).`
+  process.stdout.write(
+    JSON.stringify(publicResult(stripPendingPath(obj)), null, pretty ? 2 : 0) + "\n"
   );
 }
 
@@ -180,7 +208,7 @@ const courseFlags = [...operationalFlags, "vpn-mode", "course-sites"];
 const itemFlags = [...courseFlags, "course-map", "manifest"];
 const queryFlags = [...itemFlags, "source", "course"];
 const dueFlags = [...queryFlags, "from", "to", "days", "year", "term"];
-const hoppiiFlags = [...operationalFlags, "source", "folder", "range", "scope", "max-pages", "refresh", "cache-dir"];
+const hoppiiFlags = [...operationalFlags, "source", "folder", "range", "scope", "message-folder", "message-range", "bulletin-scope", "max-pages", "refresh", "cache-dir"];
 const commandFlags = {
   help: [],
   init: ["faculty-code", "base-dir", "backend", "vpn-mode", "yes", "create-base-dir"],
@@ -189,20 +217,27 @@ const commandFlags = {
   courses: [...browserFlags, "source", "base-dir", "course-map", "headed", "vpn-mode", "code", "folder", "moodle-id", "webclass-code", "alias"],
   login: [...browserFlags, "source", "vpn-mode"],
   "browser-stop": browserFlags,
-  "auth-status": ["backend"],
+  "auth-status": ["backend", "args-file"],
   "auth-set": ["source", "username", "backend"],
   "auth-clear": ["source", "backend"],
-  "list-courses": [...courseFlags, "source"],
-  "list-items": queryFlags,
-  "resolve-items": [...queryFlags, "items", "all"],
-  "fetch-items": [...itemFlags, "input", "dest-root", "actor", "include-bundles", "force"],
-  "get-course-updates": queryFlags,
-  "get-due-items": [...dueFlags, "no-body"],
-  "sweep-due-text": dueFlags,
-  "diff-tasks": [...dueFlags, "input"],
-  "get-timetable": [...operationalFlags, "date", "course-map", "timetable", "faculty-code", "cache-dir"],
-  "list-hoppii-items": [...hoppiiFlags, "year"],
-  "get-hoppii-item": [...hoppiiFlags, "item-id", "item_id"],
+  "list-courses": [...courseFlags, "source", "args-file"],
+  "list-items": [...queryFlags, "args-file"],
+  "resolve-items": [...queryFlags, "items", "item-ids", "all", "concurrency", "args-file"],
+  "fetch-items": [...itemFlags, "input", "dest-root", "actor", "include-bundles", "force", "concurrency", "args-file"],
+  "get-course-updates": [...queryFlags, "args-file"],
+  "get-due-items": [...dueFlags, "no-body", "include-body", "args-file"],
+  "sweep-due-text": [...dueFlags, "args-file"],
+  "diff-tasks": [...dueFlags, "input", "args-file"],
+  "get-timetable": [...operationalFlags, "date", "course-map", "timetable", "faculty-code", "cache-dir", "args-file"],
+  "get-syllabus-info": [...operationalFlags, "course", "year", "term", "faculty-code", "syllabus-id", "course-map", "cache-dir", "vpn-mode", "args-file"],
+  "search-syllabus": ["query", "faculty", "year", "term", "cache-dir", "args-file"],
+  "search-opac": ["query", "title", "author", "publisher", "isbn", "issn", "subject", "call-number", "ncid", "library", "material-type", "year-from", "year-to", "sort", "page", "per-page", "cache-dir", "args-file"],
+  "get-opac-item": ["bibid", "record-type", "include-loan-status", "no-loan-status", "cache-dir", "args-file"],
+  "list-faculty-news": ["faculty", "year", "audience", "source", "max-items", "refresh", "cache-dir", "args-file"],
+  "get-faculty-news-item": ["faculty", "source", "item-id", "item_id", "year", "refresh", "cache-dir", "args-file"],
+  "search-materials": ["query", "source", "course", "manifest", "course-map", "args-file"],
+  "list-hoppii-items": [...hoppiiFlags, "year", "args-file"],
+  "get-hoppii-item": [...hoppiiFlags, "item-id", "item_id", "args-file"],
 };
 
 function configurationOverrides(flags, command) {
@@ -223,18 +258,15 @@ function configurationOverrides(flags, command) {
         (flag === "faculty-code" && !facultyCodePattern.test(value))) {
       throw new UniversityFetchError("INVALID_ARGUMENT", `Invalid value for --${flag}.`);
     }
+    // On get-syllabus-info, --faculty-code is the MCP catalog faculty_code paired
+    // with --syllabus-id; it must not override the configured default_faculty_code.
+    if (flag === "faculty-code" && name === "get-syllabus-info") continue;
     options[key] = flag === "backend" ? value.toLowerCase() : value;
   }
   return options;
 }
 
-function requireStringFlag(flags, flagName) {
-  if (flags[flagName] === undefined) return undefined;
-  if (typeof flags[flagName] !== "string" || !flags[flagName].trim()) {
-    throw new UniversityFetchError("INVALID_ARGUMENT", `Flag "--${flagName}" requires a non-empty string value.`);
-  }
-  return flags[flagName];
-}
+const requireStringFlag = readStringFlag;
 
 function usageText() {
   const rawManifestPath = process.env.UNIVERSITY_FETCH_MANIFEST_PATH?.trim()
@@ -248,6 +280,9 @@ function usageText() {
     rawProfileDir ?? DEFAULT_PROFILE_DIR,
     DEFAULT_PROFILE_DIR
   );
+  const aliasLines = Object.entries(MCP_CLI_TOOL_MAP).map(
+    ([tool, commandName]) => `  ${commandName} / ${tool}`
+  );
   return [
     "university-fetch - Read-only WebClass, CIS Moodle, course site & Hoppii portal enumeration, resolution, and fetch CLI",
     "",
@@ -257,6 +292,14 @@ function usageText() {
     "  3. university-fetch login --pretty          (sign in via CLI FIRST before starting the MCP server)",
     "  4. university-fetch courses init --pretty   (or `courses add` non-interactively)",
     "  5. Start `university-fetch-mcp` (recommended env: UNIVERSITY_FETCH_BROWSER_TRANSPORT=pipe)",
+    "",
+    "All 19 MCP tools are directly callable via CLI without running an MCP server (same shared core",
+    "logic; compact JSON by default, --pretty for indented JSON, structured JSON errors + non-zero",
+    "exit codes). All 19 commands also accept --args-file <path|-> with a JSON object matching the",
+    "MCP tool input schema ('-' reads stdin); explicit CLI flags override args-file fields:",
+    "",
+    "MCP-equivalent commands (kebab-case / snake_case aliases):",
+    ...aliasLines,
     "",
     "Usage:",
     "  university-fetch init [--faculty-code <code>] [--base-dir <dir>] [--backend <backend>] [--vpn-mode <mode>] [--yes] [--create-base-dir] [--pretty]",
@@ -268,48 +311,62 @@ function usageText() {
     "  university-fetch courses add --code <code> --folder <name> [--moodle-id <id>] [--webclass-code <code>] [--alias <name>] [--base-dir <dir>] [--course-map <path>] [--pretty]",
     "  university-fetch login [--source webclass|moodle|all] [--profile-dir <dir>] [--browser-port <port>] [--pretty]",
     "  university-fetch browser-stop [--profile-dir <dir>] [--browser-port <port>] [--pretty]",
-    "  university-fetch auth-status [--backend <none|keychain|secret_service|command|oci_vault>] [--pretty]",
+    "  university-fetch auth-status [--backend <none|keychain|secret_service|command|oci_vault>] [--args-file <path|->] [--pretty]",
     "  university-fetch auth-set --source <webclass|moodle> --username <id> [--backend <keychain|secret_service>]  (reads password from stdin)",
     "  university-fetch auth-clear --source <webclass|moodle|all> [--backend <keychain|secret_service>] [--pretty]",
-    "  university-fetch list-courses [--source webclass|moodle|site|all] [--profile-dir <dir>] [--browser-port <port>] [--headed] [--pretty]",
-    "  university-fetch list-items --source <webclass|moodle|site> --course <code|name|url> [--manifest <path>] [--profile-dir <dir>] [--browser-port <port>] [--headed] [--pretty]",
-    "  university-fetch resolve-items --source <webclass|moodle|site> --course <code|name|url> (--items <id1,id2,...> | --all) [--manifest <path>] [--profile-dir <dir>] [--browser-port <port>] [--headed] [--pretty]",
-    "  university-fetch fetch-items --input <resolved.json|-> [--manifest <path>] [--course-map <path>] [--dest-root <dir>] [--actor <name>] [--include-bundles] [--force] [--profile-dir <dir>] [--browser-port <port>] [--headed] [--pretty]",
-    "  university-fetch get-due-items [--source <source>] [--course <course>] [--from <date>] [--to <date>] [--days <N>] [--no-body]",
-    "  university-fetch sweep-due-text [--source <source>] [--course <course>] [--from <date>] [--to <date>] [--days <N>]",
-    "  university-fetch get-timetable [--date <YYYY-MM-DD>]",
-    "  university-fetch get-course-updates [--source <webclass|moodle|site|all>] [--course <code|name>] [--pretty]",
-    "  university-fetch list-hoppii-items [--source <all|messages|bulletin>] [--folder <inbox|sent|trash_inbox|trash_sent|draft>] [--range <all|3months|6months>] [--scope <active|history|saved>] [--year <YYYY>] [--max-pages <N>] [--refresh] [--pretty]",
-    "  university-fetch get-hoppii-item --item-id <hoppii:msg:ID|hoppii:bulletin:ID> [--folder <folder>] [--range <range>] [--scope <scope>] [--max-pages <N>] [--refresh] [--pretty]  (note: marks unread Hoppii items as read on the server)",
-    "  university-fetch diff-tasks --input <notion-task-array.json|-> [--source <webclass|moodle|site|all>] [--course <course>] [--from <date>] [--to <date>]",
+    "  university-fetch list-courses [--source webclass|moodle|site|all] [--profile-dir <dir>] [--browser-port <port>] [--headed] [--args-file <path|->] [--pretty]",
+    "  university-fetch list-items --source <webclass|moodle|site> --course <code|name|url> [--manifest <path>] [--profile-dir <dir>] [--browser-port <port>] [--headed] [--args-file <path|->] [--pretty]",
+    "  university-fetch resolve-items --source <webclass|moodle|site> --course <code|name|url> (--items <id1,id2,...> | --all) [--concurrency <1..6>] [--manifest <path>] [--profile-dir <dir>] [--browser-port <port>] [--headed] [--args-file <path|->] [--pretty]",
+    "  university-fetch fetch-items (--input <resolved.json|-> | --args-file <path|->) [--concurrency <1..6>] [--manifest <path>] [--course-map <path>] [--dest-root <dir>] [--actor <name>] [--include-bundles] [--force] [--profile-dir <dir>] [--browser-port <port>] [--headed] [--pretty]",
+    "  university-fetch get-due-items [--source <source>] [--course <course>] [--from <date>] [--to <date>] [--days <N>] [--include-body | --no-body] [--args-file <path|->] [--pretty]",
+    "  university-fetch sweep-due-text [--source <source>] [--course <course>] [--from <date>] [--to <date>] [--days <N>] [--args-file <path|->] [--pretty]",
+    "  university-fetch get-timetable [--date <YYYY-MM-DD>] [--args-file <path|->] [--pretty]",
+    "  university-fetch get-syllabus-info [--course <code|name|all>] [--year <YYYY>] [--term <spring|fall>] [--faculty-code <code>] [--syllabus-id <id>] [--args-file <path|->] [--pretty]",
+    "  university-fetch search-syllabus --query <text> [--faculty <name>] [--year <YYYY>] [--term <spring|fall>] [--cache-dir <dir>] [--args-file <path|->] [--pretty]",
+    "  university-fetch search-opac (--query <text> | --title <text> | --author <text> | --publisher <text> | --isbn <isbn> | --issn <issn> | --subject <text> | --call-number <text> | --ncid <ncid>) [--library <library>] [--material-type <type>] [--year-from <YYYY>] [--year-to <YYYY>] [--sort <sort>] [--page <N>] [--per-page <20|50|100>] [--cache-dir <dir>] [--args-file <path|->] [--pretty]",
+    "  university-fetch get-opac-item --bibid <id> [--record-type <book|serial>] [--include-loan-status | --no-loan-status] [--cache-dir <dir>] [--args-file <path|->] [--pretty]",
+    "  university-fetch list-faculty-news --faculty <faculty> [--year <YYYY>] [--audience <all|students>] [--source <source>] [--max-items <N>] [--refresh] [--cache-dir <dir>] [--args-file <path|->] [--pretty]",
+    "  university-fetch get-faculty-news-item --faculty <faculty> --source <source> (--item-id <id> | --item_id <id>) [--year <YYYY>] [--refresh] [--cache-dir <dir>] [--args-file <path|->] [--pretty]",
+    "  university-fetch search-materials --query <text> [--source <webclass|moodle|site|all>] [--course <course>] [--manifest <path>] [--course-map <path>] [--args-file <path|->] [--pretty]",
+    "  university-fetch get-course-updates [--source <webclass|moodle|site|all>] [--course <code|name>] [--args-file <path|->] [--pretty]",
+    "  university-fetch list-hoppii-items [--source <all|messages|bulletin>] [--folder|--message-folder <inbox|sent|trash_inbox|trash_sent|draft>] [--range|--message-range <all|3months|6months>] [--scope|--bulletin-scope <active|history|saved>] [--year <YYYY>] [--max-pages <N>] [--refresh] [--args-file <path|->] [--pretty]",
+    "  university-fetch get-hoppii-item --item-id <hoppii:msg:ID|hoppii:bulletin:ID> [--source <messages|bulletin>] [--folder|--message-folder <folder>] [--range|--message-range <range>] [--scope|--bulletin-scope <scope>] [--max-pages <N>] [--refresh] [--args-file <path|->] [--pretty]  (note: marks unread Hoppii items as read on the server)",
+    "  university-fetch diff-tasks (--input <notion-task-array.json|-> | --args-file <path|->) [--source <webclass|moodle|site|all>] [--course <course>] [--from <date>] [--to <date>] [--pretty]",
     "",
     "Options:",
+    "  --args-file <path|->    JSON object matching the MCP tool input schema; '-' reads stdin (CLI flags override fields)",
     "  --source <src>          Target source: webclass | moodle | site | all",
     "  --course <query>        Course code (e.g. C0101), course name, or course URL",
-    "  --year <YYYY>           Academic year for deadline, sweep and task comparisons",
-    "  --term <spring|fall>    Academic term for deadline, sweep and task comparisons",
+    "  --year <YYYY>           Academic year for deadlines, syllabus, news, task comparisons and list-hoppii-items (not get-hoppii-item)",
+    "  --term <spring|fall>    Academic term for deadlines, syllabus and task comparisons",
     "  --items <id1,id2,...>   Comma-separated item_ids to resolve",
     "  --all                   Resolve all items in the course",
-    "  --input <path|->        Resolved manifest JSON file path, or '-' to read from stdin",
+    "  --concurrency <1..6>    Bounded parallel resolve/fetch concurrency (default: 4)",
+    "  --input <path|->        Resolved manifest or Notion task JSON file path, or '-' to read from stdin",
+    "  --include-body          Include deadline body sweep for get-due-items (default: true)",
+    "  --no-body               Skip deadline body sweep for get-due-items",
+    "  --include-loan-status   Fetch live OPAC loan status for physical holdings (default: true)",
+    "  --no-loan-status        Skip live OPAC loan status lookup",
     "  --vpn-mode <mode>       external | helper | disabled for login and course operations",
     "  --course-sites <path>   Course site allowlist for course operations",
     "  --timetable <path>      Timetable JSON for get-timetable / doctor",
-    "  --faculty-code <code>   Default syllabus faculty for init / get-timetable",
+    "  --faculty-code <code>   Default syllabus faculty for init / get-timetable; on get-syllabus-info it sets the catalog faculty_code paired with --syllabus-id without overriding default_faculty_code",
     "  --base-dir <dir>        Destination directory for init / courses init / courses add",
     "  --backend <backend>     Credential backend: none | keychain | secret_service | command | oci_vault",
     "  --yes                   Allow non-interactive init using flags and safe OS defaults",
     "  --create-base-dir       Allow init (including --yes) to create a missing --base-dir",
     "  --code <code>           Course code for courses add",
-    "  --folder <name>         Local folder name for courses add",
+    "  --folder <name>         Local folder name for courses add (or Hoppii message_folder alias)",
     "  --moodle-id <id>        Numeric Moodle course ID for courses add",
     "  --webclass-code <code>  WebClass course code for courses add",
     "  --alias <name>          Comma-separated alias name(s) for courses add",
-    "  --cache-dir <dir>       Cache directory for get-timetable and Hoppii commands",
+    "  --cache-dir <dir>       Cache directory for get-timetable, syllabus, OPAC, news, and Hoppii commands",
     "  --course-map <path>     Course-to-folder mapping JSON path",
     "  --dest-root <dir>       Override base directory for course folders (still requires course mapping)",
     "  --actor <name>          Actor recorded in manifest.json (e.g. antigravity, codex, muse, cli)",
     "  --include-bundles       Also download optional folder ZIP bundles alongside individual files",
     "  --force                 Re-fetch even if item_id is already recorded in manifest.json",
+    "  --refresh               Bypass cached pages for news/Hoppii commands",
     `  --manifest <path>       Path to fetch ledger JSON (default: ${displayManifestPath})`,
     `  --profile-dir <dir>     Dedicated Chromium profile dir (default: ${displayProfileDir})`,
     `  --browser-port <port>   Dedicated Chromium local CDP port (default: ${DEFAULT_BROWSER_PORT})`,
@@ -336,6 +393,7 @@ async function main() {
     const validatedManifestPath = requireStringFlag(flags, "manifest");
     const validatedInputPath = requireStringFlag(flags, "input");
     const validatedDestRoot = requireStringFlag(flags, "dest-root");
+    const validatedArgsFile = requireStringFlag(flags, "args-file");
     requireStringFlag(flags, "course-sites");
     requireStringFlag(flags, "timetable");
     requireStringFlag(flags, "cache-dir");
@@ -359,6 +417,113 @@ async function main() {
 
     const headed = parseBooleanFlag(flags.headed, "headed");
     let result;
+    const resolvedMcpCommand = resolveMcpCommand(command);
+    if (resolvedMcpCommand) {
+      const { tool } = resolvedMcpCommand;
+      if (POSITIONAL_REJECTING_MCP_TOOLS.has(tool) && positional.length > 0) {
+        throw new UniversityFetchError(
+          "INVALID_ARGUMENT",
+          `Unexpected positional argument "${positional[0]}" for "${command}".`
+        );
+      }
+      let baseArgs = {};
+      let skipShapeValidation = false;
+      if (tool === "fetch_items") {
+        const hasInput = validatedInputPath !== undefined;
+        const hasArgsFile = validatedArgsFile !== undefined;
+        if (hasInput && hasArgsFile) {
+          throw new UniversityFetchError(
+            "INVALID_ARGUMENT",
+            "Specify either --input or --args-file, not both."
+          );
+        }
+        if (!hasInput && !hasArgsFile) {
+          throw new UniversityFetchError(
+            "INVALID_ARGUMENT",
+            "Specify --input <resolved.json|-> or --args-file <args.json|-> containing resolve-items output."
+          );
+        }
+        if (hasInput) {
+          const rawJson =
+            validatedInputPath === "-"
+              ? fs.readFileSync(0, "utf8")
+              : fs.readFileSync(validatedInputPath, "utf8");
+          let parsed;
+          try {
+            parsed = JSON.parse(rawJson);
+          } catch {
+            throw new UniversityFetchError(
+              "INVALID_ARGUMENT",
+              `Failed to parse JSON input from ${validatedInputPath}.`
+            );
+          }
+          baseArgs = { resolved_items: parsed };
+          skipShapeValidation = true;
+        } else {
+          baseArgs = readArgsFile(validatedArgsFile, tool);
+        }
+      } else if (tool === "diff_tasks") {
+        const hasInput = validatedInputPath !== undefined;
+        const hasArgsFile = validatedArgsFile !== undefined;
+        if (hasInput && hasArgsFile) {
+          throw new UniversityFetchError(
+            "INVALID_ARGUMENT",
+            "Specify either --input or --args-file, not both."
+          );
+        }
+        if (!hasInput && !hasArgsFile) {
+          throw new UniversityFetchError(
+            "INVALID_ARGUMENT",
+            "Provide --input <notion-task-array.json|-> or --args-file <args.json|->."
+          );
+        }
+        if (hasInput) {
+          let notionTasks;
+          try {
+            notionTasks = JSON.parse(
+              fs.readFileSync(validatedInputPath === "-" ? 0 : validatedInputPath, "utf8")
+            );
+          } catch {
+            throw new UniversityFetchError(
+              "INVALID_ARGUMENT",
+              "Could not read the Notion task JSON array."
+            );
+          }
+          baseArgs = { notion_tasks: notionTasks };
+          skipShapeValidation = true;
+        } else {
+          baseArgs = readArgsFile(validatedArgsFile, tool);
+        }
+      } else {
+        baseArgs = validatedArgsFile !== undefined ? readArgsFile(validatedArgsFile, tool) : {};
+      }
+      result = await dispatchMcpParityCommand({
+        command,
+        args: baseArgs,
+        flags,
+        overrides,
+        manifestPath: validatedManifestPath,
+        destRoot: validatedDestRoot,
+        profileDir: validatedProfileDir,
+        port,
+        headed,
+        defaultActor: process.env.UNIVERSITY_FETCH_ACTOR || "cli",
+        handlers: CLI_HANDLERS,
+        skipShapeValidation,
+      });
+      if (tool === "auth_status") {
+        // `publicResult` intentionally redacts keys named `auth`; sanitize the
+        // status object inside dispatch first so this shape is preserved safely.
+        process.stdout.write(
+          JSON.stringify(stripPendingPath(result), null, pretty ? 2 : 0) + "\n"
+        );
+        exitCode = 0;
+        return;
+      }
+      printJson(result, pretty);
+      exitCode = computeMcpCliExitCode(tool, result);
+      return;
+    }
     if (command === "init") {
       if (positional.length > 0) {
         throw new UniversityFetchError("INVALID_ARGUMENT", `Unexpected positional argument "${positional[0]}" for "init".`);
@@ -464,77 +629,6 @@ async function main() {
         profileDir: validatedProfileDir,
         port,
       });
-    } else if (command === "get-timetable") {
-      result = await getTimetable({ ...overrides, date: flags.date, profileDir: validatedProfileDir, port, headed });
-    } else if (command === "get-course-updates") {
-      result = await getCourseUpdates({
-        ...overrides,
-        source: flags.source, course: flags.course, manifestPath: validatedManifestPath,
-        profileDir: validatedProfileDir, port, headed,
-      });
-    } else if (command === "list-hoppii-items" || command === "list_hoppii_items") {
-      if (positional.length > 0) {
-        throw new UniversityFetchError("INVALID_ARGUMENT", `Unexpected positional argument "${positional[0]}" for "${command}".`);
-      }
-      result = await listHoppiiItems({
-        ...overrides,
-        source: flags.source ?? "all",
-        message_folder: flags.folder,
-        message_range: flags.range,
-        bulletin_scope: flags.scope,
-        year: flags.year === undefined ? undefined : flags.year === true ? NaN : Number(flags.year),
-        max_pages: flags["max-pages"] === undefined ? undefined : flags["max-pages"] === true ? NaN : Number(flags["max-pages"]),
-        refresh: parseBooleanFlag(flags.refresh, "refresh"),
-        profileDir: validatedProfileDir,
-        port,
-        headed,
-      });
-    } else if (command === "get-hoppii-item" || command === "get_hoppii_item") {
-      if (positional.length > 0) {
-        throw new UniversityFetchError("INVALID_ARGUMENT", `Unexpected positional argument "${positional[0]}" for "${command}".`);
-      }
-      result = await getHoppiiItem({
-        ...overrides,
-        item_id: flags["item-id"] ?? flags.item_id,
-        source: flags.source,
-        message_folder: flags.folder,
-        message_range: flags.range,
-        bulletin_scope: flags.scope,
-        max_pages: flags["max-pages"] === undefined ? undefined : flags["max-pages"] === true ? NaN : Number(flags["max-pages"]),
-        refresh: parseBooleanFlag(flags.refresh, "refresh"),
-        profileDir: validatedProfileDir,
-        port,
-        headed,
-      });
-    } else if (["get-due-items", "sweep-due-text", "diff-tasks"].includes(command)) {
-      const options = {
-        ...overrides,
-        source: flags.source, course: flags.course, from: flags.from, to: flags.to,
-        year: flags.year === undefined ? undefined : flags.year === true ? NaN : Number(flags.year),
-        term: flags.term,
-        days: flags.days === undefined ? undefined : flags.days === true ? NaN : Number(flags.days),
-        manifestPath: validatedManifestPath, profileDir: validatedProfileDir, port, headed,
-      };
-      if (command === "get-due-items") result = await getDueItems({ ...options, include_body: !parseBooleanFlag(flags["no-body"], "no-body") });
-      if (command === "sweep-due-text") result = await sweepDueText(options);
-      if (command === "diff-tasks") {
-        if (!validatedInputPath) throw new UniversityFetchError("INVALID_ARGUMENT", "Provide --input.");
-        let notion_tasks;
-        try { notion_tasks = JSON.parse(fs.readFileSync(validatedInputPath === "-" ? 0 : validatedInputPath, "utf8")); }
-        catch { throw new UniversityFetchError("INVALID_ARGUMENT", "Could not read the Notion task JSON array."); }
-        result = await diffTasks({ ...options, notion_tasks });
-      }
-    } else if (command === "auth-status") {
-      const status = getAuthStatus(overrides);
-      const sanitizedStatus = publicResult(status);
-      const backend = publicResult(
-        status?.webclass?.backend ?? status?.moodle?.backend ?? resolveCredentialBackend(overrides)
-      );
-      // `publicResult` intentionally redacts keys named `auth`; sanitize the status
-      // object itself first so the structured auth-status payload is preserved safely.
-      result = { ok: true, backend, auth: sanitizedStatus, keychain: sanitizedStatus };
-      process.stdout.write(JSON.stringify(result, null, pretty ? 2 : 0) + "\n");
-      return;
     } else if (command === "auth-set") {
       if (!LMS_SOURCES.includes(flags.source)) {
         throw new UniversityFetchError("INVALID_ARGUMENT", "Specify --source webclass or moodle");
@@ -579,93 +673,14 @@ async function main() {
         throw new UniversityFetchError("INVALID_ARGUMENT", `Invalid source: ${src}`);
       }
       result = { ok: true, results: targets.map((s) => deleteCredentials(s, overrides)) };
-    } else if (command === "list-courses" || command === "list_courses") {
-      result = await listCourses({
-        ...overrides,
-        source: flags.source || "all",
-        profileDir: validatedProfileDir,
-        port,
-        headed,
-      });
-    } else if (command === "list-items" || command === "list_items") {
-      result = await listItems({
-        ...overrides,
-        source: flags.source,
-        course: flags.course,
-        manifestPath: validatedManifestPath,
-        profileDir: validatedProfileDir,
-        port,
-        headed,
-      });
-    } else if (command === "resolve-items" || command === "resolve_items") {
-      result = await resolveItems({
-        ...overrides,
-        source: flags.source,
-        course: flags.course,
-        itemIds: flags.items || [],
-        all: parseBooleanFlag(flags.all, "all"),
-        manifestPath: validatedManifestPath,
-        profileDir: validatedProfileDir,
-        port,
-        headed,
-      });
-    } else if (command === "fetch-items" || command === "fetch_items") {
-      if (!validatedInputPath) {
-        throw new UniversityFetchError(
-          "INVALID_ARGUMENT",
-          "Specify --input <resolved.json|-> containing resolve-items output."
-        );
-      }
-      const rawJson =
-        validatedInputPath === "-"
-          ? fs.readFileSync(0, "utf8")
-          : fs.readFileSync(validatedInputPath, "utf8");
-      let parsed;
-      try {
-        parsed = JSON.parse(rawJson);
-      } catch {
-        throw new UniversityFetchError(
-          "INVALID_ARGUMENT",
-          `Failed to parse JSON input from ${validatedInputPath}.`
-        );
-      }
-      result = await fetchItems({
-        ...overrides,
-        resolvedItems: parsed,
-        manifestPath: validatedManifestPath,
-        destRoot: validatedDestRoot,
-        actor: flags.actor || process.env.UNIVERSITY_FETCH_ACTOR || "cli",
-        includeBundles: parseBooleanFlag(flags["include-bundles"], "include-bundles"),
-        force: parseBooleanFlag(flags.force, "force"),
-        profileDir: validatedProfileDir,
-        port,
-        headed,
-      });
     } else {
       throw new UniversityFetchError("UNKNOWN_COMMAND", `Unknown command: ${command}`);
     }
 
     printJson(hoppii ? sanitizeHoppiiValue(result) : result, pretty);
     exitCode = result.ok === false ? 1 : result.partial ? 2 : 0;
-    if ((command === "list-hoppii-items" || command === "list_hoppii_items") &&
-        Array.isArray(result.coverage)) {
-      const hasFailed = result.coverage.some(row => row.status === "failed");
-      const hasPartial = result.coverage.some(row => row.status === "partial");
-      const hasUsable = result.coverage.some(row => ["ok", "partial"].includes(row.status));
-      if (hasFailed) {
-        exitCode = hasUsable ? 2 : 1;
-      } else if (hasPartial) {
-        exitCode = 2;
-      }
-    }
   } catch (err) {
-    const errorPayload =
-      err instanceof UniversityFetchError
-        ? err.toJSON()
-        : {
-            code: err.code || "INTERNAL_ERROR",
-            message: err.message || String(err),
-          };
+    const errorPayload = formatCliErrorPayload(err);
     const error = hoppii ? sanitizeHoppiiValue(errorPayload) : errorPayload;
     printJson({ ok: false, error, warnings: error.warnings ?? [] }, pretty);
     exitCode = 1;

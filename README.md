@@ -232,6 +232,8 @@ university-fetch resolve-items --source webclass --course S0001 --items wc:S0001
 university-fetch browser-stop --pretty
 ```
 
+`resolve-items` と `fetch-items` は並列数を制御する `--concurrency <1..6>`（既定 4）と、MCP 形式の JSON をファイルまたは標準入力から渡す `--args-file <path|->` も受け付けます。`fetch-items` は従来どおり `--input <path|->` も使用できます。
+
 ## 締切・時間割・タスク差分
 
 ```bash
@@ -241,9 +243,9 @@ university-fetch get-timetable --date 2026-12-04 --pretty
 university-fetch diff-tasks --source moodle --course moodle:1001 --input notion-tasks.json --pretty
 ```
 
-- `get-due-items` / `sweep-due-text`: 課題・テスト等の正式締切と本文中の期日候補を抽出します。
+- `get-due-items` / `sweep-due-text`: 課題・テスト等の正式締切と本文中の期日候補を抽出します。`get-due-items` は `--include-body` / `--no-body` で本文スイープの有無を切り替えられます。
 - `get-timetable`: WebClass 時間割と `~/.config/university-fetch/timetable.json` の補完・学年暦・教室変更を組み合わせます。
-- `diff-tasks`: 外部タスク一覧（JSON）と LMS 上の活動を読み取り専用で突合します。
+- `diff-tasks`: 外部タスク一覧（JSON）と LMS 上の活動を読み取り専用で突合します。タスク一覧は `--input <path|->` のほか、MCP 形式の `notion_tasks` を含む JSON を `--args-file <path|->` で渡すこともできます。
 
 ### `diff-tasks` 入力 JSON（Notion タスク一覧）の仕様
 
@@ -279,18 +281,106 @@ university-fetch diff-tasks --source moodle --course moodle:1001 --input notion-
 ]
 ```
 
-### MCP ツール専用の検索・取得（CLI コマンドなし）
-
-以下の 7 操作は **MCP ツール専用** です。`university-fetch` CLI には対応するサブコマンドがなく、`university-fetch-mcp` の MCP ツールとして利用します。
-
-- `search_syllabus` / `get_syllabus_info`: 公開 Web シラバスを検索・詳細取得します。
-- `search_opac` / `get_opac_item`: 法政大学図書館 OPAC を公開検索します（ログイン不要）。
-- `list_faculty_news` / `get_faculty_news_item`: 学部公式サイトのお知らせを取得します。
-- `search_materials`: `~/.config/university-fetch/manifest.json` に記録された取得済み資料を検索します（ネットワーク通信・ファイル書込みなし）。
-
 ## 取得済み資料の検索
 
-`search_materials` は **MCP ツール専用** です（CLI サブコマンドはありません）。`~/.config/university-fetch/manifest.json` に記録された取得済み資料のタイトル・ファイル名を検索します（ネットワーク通信・ファイル書込みなし）。
+`search-materials`（別名 `search_materials`）は `~/.config/university-fetch/manifest.json` に記録された取得済み資料のタイトル・ファイル名を検索します（ネットワーク通信・ファイル書込みなし）。MCP ツール `search_materials` と同じコア実装を使用します。
+
+```bash
+# 取得済み資料をタイトル・ファイル名で検索
+university-fetch search-materials --query "Sample" --pretty
+
+# ソースや科目を絞り込んで検索
+university-fetch search-materials --query "Sample" --source webclass --course S0001 --pretty
+```
+
+フラグは `--query`（必須）、`--source`（`webclass` / `moodle` / `site` / `all`、既定 `all`）、`--course`、`--manifest`、`--course-map` に対応します。
+
+## シラバス検索・詳細（CLI）
+
+公開 Web シラバスの検索と詳細取得は、MCP ツール `search_syllabus` / `get_syllabus_info` と同じコア実装を CLI コマンド `search-syllabus` / `get-syllabus-info` から直接利用できます（ログイン不要・読み取り専用）。
+
+```bash
+# 科目名の部分一致でシラバスを検索（全学部対象・当年度・春学期）
+university-fetch search-syllabus --query "線形代数" --year 2026 --term spring --pretty
+
+# 学部を指定して検索
+university-fetch search-syllabus --query "線形代数" --faculty "デザイン工学部" --pretty
+
+# 検索結果の detail_args をそのまま詳細取得に渡す
+university-fetch search-syllabus --query "線形代数" \
+  | jq '.candidates[0].detail_args' \
+  | university-fetch get-syllabus-info --args-file - --pretty
+
+# 授業コード・履修科目名を指定して詳細取得
+university-fetch get-syllabus-info --course C0103 --year 2026 --term spring --pretty
+university-fetch get-syllabus-info --course "Sample Course" --pretty
+```
+
+`search-syllabus` は `--query`（必須）、`--faculty`、`--year`、`--term`（`spring` / `fall`）に対応します。`get-syllabus-info` は `--course`、`--year`、`--term`、`--faculty-code`、`--syllabus-id` に対応します。
+
+## 図書館 OPAC 検索・詳細（CLI）
+
+法政大学図書館 OPAC の公開検索と書誌・所蔵詳細は、MCP ツール `search_opac` / `get_opac_item` と同じコア実装を CLI コマンド `search-opac` / `get-opac-item` から直接利用できます（ログイン不要・読み取り専用。予約・貸出延長・ILL などの変更操作はありません）。
+
+```bash
+# 蔵書検索（ログイン不要・公開情報のみ）
+university-fetch search-opac --query "Python" --per-page 20 --pretty
+university-fetch search-opac --title "情報" --author "Sample" --year-from 2020 --year-to 2026 --pretty
+
+# 検索結果の detail_args をそのまま詳細取得に渡す
+university-fetch search-opac --query "Python" \
+  | jq '.items[0].detail_args' \
+  | university-fetch get-opac-item --args-file - --pretty
+
+# 書誌 ID を指定して書誌詳細・所蔵・貸出状態を取得（--no-loan-status で貸出照会を省略）
+university-fetch get-opac-item --bibid 1234567890 --pretty
+university-fetch get-opac-item --bibid 1234567890 --no-loan-status --pretty
+```
+
+`search-opac` は `--query` / `--title` / `--author` / `--publisher` / `--isbn` / `--issn` / `--subject` / `--call-number` / `--ncid` から 1〜3 項目と、`--library` / `--material-type` / `--year-from` / `--year-to` / `--sort` / `--page` / `--per-page` に対応します。`get-opac-item` は `--bibid`（必須）、`--record-type`、`--include-loan-status` / `--no-loan-status` に対応します。
+
+## 学部お知らせ（CLI）
+
+学部公式サイトのお知らせ一覧と詳細は、MCP ツール `list_faculty_news` / `get_faculty_news_item` と同じコア実装を CLI コマンド `list-faculty-news` / `get-faculty-news-item` から直接利用できます（ログイン不要・読み取り専用）。
+
+```bash
+# 学部公式サイトのお知らせ一覧（新しい順）
+university-fetch list-faculty-news --faculty "理工学部" --max-items 20 --pretty
+university-fetch list-faculty-news --faculty "情報科学部" --year 2026 --audience students --pretty
+
+# 一覧の detail_args をそのまま詳細取得に渡す
+university-fetch list-faculty-news --faculty "理工学部" \
+  | jq '.items[0].detail_args' \
+  | university-fetch get-faculty-news-item --args-file - --pretty
+```
+
+`list-faculty-news` は `--faculty`（必須）、`--year`、`--audience`、`--source`、`--max-items`、`--refresh` に対応します。`get-faculty-news-item` は `--faculty`、`--source`、`--item-id`、`--year`、`--refresh`（または一覧の `detail_args` を `--args-file -`）に対応します。
+
+## MCP サーバー不要での利用（Codex などの CLI エージェント向け）
+
+19 個の MCP ツールはすべて CLI から同じコア実装を直接呼び出せます。Codex などの CLI エージェントは `university-fetch-mcp` を起動せずに `university-fetch` コマンドだけで作業できます。
+
+- **出力**: 既定は 1 行のコンパクトな機械可読 JSON（標準出力）です。人間向けに整形する場合だけ `--pretty` を付けます。
+- **エラー**: エラー時は `{ "ok": false, "error": { "code", "message", ... } }` の構造化 JSON を返し、非ゼロ終了コードで終了します（エラーは `1`、一部成功は `2`、全件成功・取得済みは `0`）。
+- **引数 JSON の受け渡し**: `--args-file <path|->` で MCP 形式の JSON オブジェクトをファイルまたは標準入力（`-`）から渡せます。明示した CLI フラグは `--args-file` の同名フィールドを上書きします。`diff-tasks` の `notion_tasks` のような配列・ネストを含む引数にも利用できます。
+- **`detail_args` のパイプ**: `search-syllabus` / `search-opac` / `list-faculty-news` / `list-hoppii-items` が返す `detail_args` は、`jq` で取り出して対応する `get-*` コマンドへ `--args-file -` でそのままパイプできます。
+
+```bash
+# エージェントからは CLI を直接呼び出す（MCP サーバー起動不要）
+university-fetch auth-status
+university-fetch list-courses --source all
+university-fetch list-items --source webclass --course S0001
+university-fetch resolve-items --source webclass --course S0001 --items wc:S0001:fe36be8672d3 --concurrency 4
+
+# MCP 形式の JSON をファイルから渡す（明示フラグは JSON の値を上書き）
+university-fetch search-opac --args-file ./opac-search.json --pretty
+university-fetch get-syllabus-info --args-file ./syllabus-detail.json --term fall
+
+# search-opac の detail_args をそのまま get-opac-item に渡す
+university-fetch search-opac --query "Python" \
+  | jq '.items[0].detail_args' \
+  | university-fetch get-opac-item --args-file -
+```
 
 ## 科目一覧の差分
 
@@ -307,7 +397,7 @@ university-fetch list-hoppii-items --source all --pretty
 university-fetch get-hoppii-item --item-id hoppii:bulletin:12345 --pretty
 ```
 
-`list-hoppii-items` は既読化せずに一覧を取得します。`get-hoppii-item` は詳細閲覧に伴いサーバー側で既読化される場合があります。
+`list-hoppii-items` は既読化せずに一覧を取得します。`get-hoppii-item` は詳細閲覧に伴いサーバー側で既読化される場合があります。フラグは `--folder`（別名 `--message-folder`）、`--range`（別名 `--message-range`）、`--scope`（別名 `--bulletin-scope`）、`--max-pages`、`--refresh` に対応し、`--year` は `list-hoppii-items` 専用です（`get-hoppii-item` では指定できません）。`list-hoppii-items` は `--year` も受け付け、`get-hoppii-item` は `--item-id` を指定します。一覧の `detail_args` は `--args-file -` でそのまま `get-hoppii-item` に渡せます。
 
 ## MCP サーバー設定
 
@@ -328,12 +418,31 @@ university-fetch get-hoppii-item --item-id hoppii:bulletin:12345 --pretty
 
 上記の `env: { "UNIVERSITY_FETCH_BROWSER_TRANSPORT": "pipe" }` は長時間起動する MCP サーバー専用です。`pipe` のブラウザは所有プロセス（MCP サーバー）の終了時に閉じられます。CLI コマンドでは既定の `cdp` トランスポートを維持し、`university-fetch login` で開いた専用 CDP ブラウザを、MCP サーバーの `pipe` 引き継ぎ（セッション Cookie を自動的に移行し、所有する専用 CDP ブラウザを自動停止します）または明示的な `university-fetch browser-stop` まで残して、セッションのみの Cookie を保持してください。
 
-公開ツール（19件）:
+### MCP 全 19 ツール ↔ CLI コマンド完全対応表
 
-- `auth_status`, `list_courses`, `list_items`, `resolve_items`, `fetch_items`
-- `get_due_items`, `sweep_due_text`, `get_timetable`, `diff_tasks`
-- **MCP ツール専用（CLI 未提供）**: `get_syllabus_info`, `search_syllabus`, `search_opac`, `get_opac_item`, `list_faculty_news`, `get_faculty_news_item`, `search_materials`
-- `get_course_updates`, `list_hoppii_items`, `get_hoppii_item`
+19 個の MCP ツールはすべて CLI から同じコア実装を直接呼び出せます。CLI の正規コマンドは kebab-case で、MCP ツール名と同じ snake_case（例: `list-courses` / `list_courses`）も別名として受け付けます。`--args-file <path|->` は全コマンド共通で利用できます。
+
+| # | MCP ツール | CLI コマンド（正規形） | ログイン | 読み取り専用・例外 |
+| --- | --- | --- | --- | --- |
+| 1 | `auth_status` | `auth-status` | 不要 | 読み取り専用（資格情報の有無のみを返し、秘密は返さない） |
+| 2 | `list_courses` | `list-courses` | WebClass / Moodle は要、`site` は不要 | 読み取り専用 |
+| 3 | `list_items` | `list-items` | WebClass / Moodle は要、`site` は不要 | 読み取り専用 |
+| 4 | `resolve_items` | `resolve-items` | LMS は要、`site` は不要 | 読み取り専用（提出・受験開始なし） |
+| 5 | `fetch_items` | `fetch-items` | LMS は要、`site` は不要 | ローカルへ保存・台帳更新（LMS 側は変更しない） |
+| 6 | `get_due_items` | `get-due-items` | 要（`site` のみは不要） | 読み取り専用 |
+| 7 | `sweep_due_text` | `sweep-due-text` | 要（`site` のみは不要） | 読み取り専用 |
+| 8 | `get_timetable` | `get-timetable` | WebClass 利用時は要 | 読み取り専用 |
+| 9 | `get_syllabus_info` | `get-syllabus-info` | 不要（履修一覧参照時は WebClass 要） | 読み取り専用 |
+| 10 | `search_syllabus` | `search-syllabus` | 不要 | 読み取り専用 |
+| 11 | `search_opac` | `search-opac` | 不要 | 読み取り専用 |
+| 12 | `get_opac_item` | `get-opac-item` | 不要 | 読み取り専用（予約・貸出延長・ILL なし） |
+| 13 | `list_faculty_news` | `list-faculty-news` | 不要 | 読み取り専用 |
+| 14 | `get_faculty_news_item` | `get-faculty-news-item` | 不要 | 読み取り専用 |
+| 15 | `diff_tasks` | `diff-tasks` | LMS は要、`site` のみは不要 | 読み取り専用（Notion へ接続しない） |
+| 16 | `search_materials` | `search-materials` | 不要 | 読み取り専用（ローカル台帳のみ、ネットワーク通信・書込みなし） |
+| 17 | `get_course_updates` | `get-course-updates` | 要（`site` のみは不要） | 例外: ローカル基準スナップショットを保存・更新（LMS 側は変更しない） |
+| 18 | `list_hoppii_items` | `list-hoppii-items` | 要 | 読み取り専用（既読化しない） |
+| 19 | `get_hoppii_item` | `get-hoppii-item` | 要 | 例外: 詳細取得に伴い対象が既読化される場合あり（`read_state_changed` 等で開示） |
 
 ## テスト
 

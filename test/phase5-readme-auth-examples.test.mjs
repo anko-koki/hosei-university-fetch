@@ -24,7 +24,30 @@ function resolveReadmePath() {
 }
 
 const README_PATH = resolveReadmePath();
+const IS_SOURCE_REPO = fs.existsSync(path.join(REPO_ROOT, "README.public.md"));
 const INSTALL_PATH = path.join(REPO_ROOT, "scripts", "install.sh");
+
+const CLI_MCP_PARITY = [
+  ["auth_status", "auth-status"],
+  ["list_courses", "list-courses"],
+  ["list_items", "list-items"],
+  ["resolve_items", "resolve-items"],
+  ["fetch_items", "fetch-items"],
+  ["get_due_items", "get-due-items"],
+  ["sweep_due_text", "sweep-due-text"],
+  ["get_timetable", "get-timetable"],
+  ["get_syllabus_info", "get-syllabus-info"],
+  ["search_syllabus", "search-syllabus"],
+  ["search_opac", "search-opac"],
+  ["get_opac_item", "get-opac-item"],
+  ["list_faculty_news", "list-faculty-news"],
+  ["get_faculty_news_item", "get-faculty-news-item"],
+  ["diff_tasks", "diff-tasks"],
+  ["search_materials", "search-materials"],
+  ["get_course_updates", "get-course-updates"],
+  ["list_hoppii_items", "list-hoppii-items"],
+  ["get_hoppii_item", "get-hoppii-item"],
+];
 
 const STUB_SOURCE = `#!/usr/bin/env node
 const fs = require("node:fs");
@@ -419,6 +442,123 @@ test("P5R5-F10: README pipes resolve-items into fetch-items --input - without pr
     /\/tmp\/[^\s`'"]*\.json\b/,
     "README must not write resolved course metadata to a predictable /tmp/*.json path"
   );
+});
+
+test("CLI-MCP parity: public README documents all 19 MCP tools with canonical CLI commands and no stale MCP-only claims", () => {
+  assert.equal(CLI_MCP_PARITY.length, 19);
+  const lines = readmeText.split(/\r?\n/);
+  for (const [tool, command] of CLI_MCP_PARITY) {
+    const row = lines.find(
+      (line) =>
+        line.trim().startsWith("|") &&
+        line.includes(`\`${tool}\``) &&
+        line.includes(`\`${command}\``)
+    );
+    assert.ok(
+      row,
+      `README must map MCP tool ${tool} to CLI command ${command} in the 19-tool parity table`
+    );
+    assert.ok(
+      readmeText.includes(`university-fetch ${command}`),
+      `README must include a CLI usage example for ${command}`
+    );
+  }
+  assert.match(readmeText, /MCP 全 19 ツール ↔ CLI コマンド完全対応表/);
+  assert.match(readmeText, /snake_case/);
+  assert.match(readmeText, /ログイン/);
+  assert.match(readmeText, /読み取り専用/);
+  assert.match(readmeText, /例外/);
+  assert.doesNotMatch(
+    readmeText,
+    /MCP ツール専用|CLI コマンドなし|CLI 未提供|CLI サブコマンドはありません|CLI サブコマンドなし/
+  );
+  assert.doesNotMatch(readmeText, /AGENT_USAGE\.md|DESIGN\.md|oracle-free|MIGRATE_ORACLE/);
+});
+
+test("CLI-MCP parity: public README documents CLI search sections, --args-file, detail_args piping, and MCP-less Codex usage", () => {
+  for (const command of [
+    "search-syllabus",
+    "get-syllabus-info",
+    "search-opac",
+    "get-opac-item",
+    "list-faculty-news",
+    "get-faculty-news-item",
+    "search-materials",
+  ]) {
+    assert.ok(
+      readmeText.includes(`university-fetch ${command}`),
+      `README must include CLI examples for ${command}`
+    );
+  }
+  assert.match(readmeText, /## シラバス検索・詳細（CLI）/);
+  assert.match(readmeText, /## 図書館 OPAC 検索・詳細（CLI）/);
+  assert.match(readmeText, /## 学部お知らせ（CLI）/);
+  assert.match(readmeText, /## 取得済み資料の検索/);
+  assert.match(readmeText, /## MCP サーバー不要での利用（Codex などの CLI エージェント向け）/);
+  assert.match(readmeText, /university-fetch-mcp/);
+  assert.match(readmeText, /Codex/);
+  assert.match(readmeText, /--args-file <path\|->/);
+  assert.match(readmeText, /--args-file -/);
+  assert.match(readmeText, /標準入力/);
+  assert.match(readmeText, /上書き/);
+  assert.match(readmeText, /detail_args/);
+  assert.match(readmeText, /jq/);
+  assert.match(readmeText, /"ok": false/);
+  assert.match(readmeText, /"error"/);
+  assert.match(readmeText, /終了コード/);
+  assert.match(readmeText, /--pretty/);
+  assert.match(readmeText, /機械可読 JSON/);
+});
+
+test("CLI-MCP parity: every bash code block in public README (including exported README.md) passes bash -n", () => {
+  const blocks = extractFencedCodeBlocks(readmeText, "bash");
+  assert.ok(blocks.length >= 10, "README must contain the CLI / agent bash examples");
+  for (const block of blocks) {
+    const result = spawnSync("bash", ["-n"], { input: block.code, encoding: "utf8" });
+    assert.equal(
+      result.status,
+      0,
+      `bash -n failed for README bash block starting at line ${block.startLine}: ${result.stderr}`
+    );
+  }
+});
+
+test("CLI-MCP parity: private README.md and AGENT_USAGE.md document 19-tool parity, agent conventions, and safety boundaries", (t) => {
+  if (!IS_SOURCE_REPO) {
+    t.skip("private README.md / AGENT_USAGE.md are not exported to the public snapshot");
+    return;
+  }
+  const privateReadme = fs.readFileSync(path.join(REPO_ROOT, "README.md"), "utf8");
+  const agentUsage = fs.readFileSync(path.join(REPO_ROOT, "AGENT_USAGE.md"), "utf8");
+  for (const [tool, command] of CLI_MCP_PARITY) {
+    assert.ok(agentUsage.includes(`\`${tool}\``), `AGENT_USAGE.md must list MCP tool ${tool}`);
+    assert.ok(
+      agentUsage.includes(`\`${command}\``),
+      `AGENT_USAGE.md must list CLI command ${command}`
+    );
+    assert.ok(privateReadme.includes(`\`${tool}\``), `README.md must list MCP tool ${tool}`);
+    assert.ok(privateReadme.includes(`\`${command}\``), `README.md must list CLI command ${command}`);
+  }
+  for (const [label, text] of [
+    ["README.md", privateReadme],
+    ["AGENT_USAGE.md", agentUsage],
+  ]) {
+    assert.match(text, /--args-file/, `${label} must document --args-file`);
+    assert.match(text, /detail_args/, `${label} must document detail_args piping`);
+    assert.match(text, /Codex/, `${label} must document Codex/non-MCP CLI usage`);
+    assert.match(text, /jq/, `${label} must show jq detail_args piping`);
+    assert.match(text, /構造化 JSON/, `${label} must document structured JSON output/errors`);
+    assert.match(text, /終了コード/, `${label} must document exit codes`);
+  }
+  assert.match(agentUsage, /get-hoppii-item/);
+  assert.match(agentUsage, /既読化/);
+  assert.match(agentUsage, /get-course-updates/);
+  assert.match(agentUsage, /course-snapshots/);
+  assert.match(agentUsage, /ローカル基準/);
+  // Existing private Oracle / migration operational notes must remain intact.
+  assert.match(privateReadme, /既存環境からの移行（Oracle \/ macOS）/);
+  assert.match(privateReadme, /MIGRATE_ORACLE/);
+  assert.match(privateReadme, /config\/oracle-free/);
 });
 
 test("P5R3-F6: scripts/install.sh passes bash -n", () => {
