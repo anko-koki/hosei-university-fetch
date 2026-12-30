@@ -82,15 +82,50 @@ test("public fetch re-resolves stable IDs and disregards client artifact bytes",
 
 test("Keychain failure exposes no secret or delete command", t => {
   const secret = "test-only-value";
-  const spy = t.mock.method(childProcess, "execFileSync", (bin, args, opts) => {
+  const hexSecret = Buffer.from(secret, "utf8").toString("hex");
+  const calls = [];
+  const spy = t.mock.method(childProcess, "spawnSync", (bin, args, opts) => {
+    calls.push({ bin, args, opts });
+    if (args[0] === "find-generic-password") {
+      return {
+        status: 44,
+        stdout: "",
+        stderr: "The specified item could not be found in the keychain.",
+      };
+    }
+    assert.deepEqual(args, ["-i"]);
+    assert.equal(bin, "/usr/bin/security");
+    assert.equal(opts.shell, false);
+    assert.ok(opts.timeout > 0);
+    assert.ok(opts.killSignal);
     assert.ok(!args.join(" ").includes(secret));
-    assert.equal(JSON.parse(opts.input).password, secret);
-    throw Error(secret);
+    assert.ok(!args.join(" ").includes(hexSecret));
+    assert.match(opts.input, /^add-generic-password -U -s university-fetch:moodle -a test-user -X [0-9a-f]+\n$/);
+    assert.ok(opts.input.includes(`-X ${hexSecret}`));
+    assert.ok(!opts.input.includes(secret));
+    // Exit 0 with non-empty stderr still marks the interactive command failed.
+    return {
+      status: 0,
+      stdout: "",
+      stderr: `security: simulated failure ${secret} ${hexSecret}`,
+    };
   });
   syncBuiltinESMExports();
   try {
-    assert.throws(() => saveCredentials("moodle", "test-user", secret, { platform: "darwin" }), /^Error: Failed to update Keychain credential\.$/);
-    assert.equal(spy.mock.callCount(), 1);
+    assert.throws(
+      () => saveCredentials("moodle", "test-user", secret, { platform: "darwin" }),
+      (err) => {
+        assert.equal(err.name, "UniversityFetchError");
+        assert.equal(err.code, "CREDENTIAL_STORE_FAILED");
+        const serialized = JSON.stringify({ message: err.message, details: err.details, json: err.toJSON?.() });
+        assert.ok(!serialized.includes(secret));
+        assert.ok(!serialized.includes(hexSecret));
+        assert.ok(!serialized.includes("simulated failure"));
+        return true;
+      }
+    );
+    assert.equal(calls.some((call) => call.args[0] === "delete-generic-password"), false);
+    assert.equal(calls.filter((call) => call.args[0] === "-i").length, 1);
   } finally { spy.mock.restore(); syncBuiltinESMExports(); }
 });
 
@@ -373,8 +408,10 @@ test("WebClass resumes saved consent only when OpenAM confirms there are no new 
 test("Moodle waits for the login form after the guarded redirect exposes its URL", async t => {
   const originalBackend = process.env.UNIVERSITY_FETCH_CREDENTIAL_BACKEND;
   process.env.UNIVERSITY_FETCH_CREDENTIAL_BACKEND = "keychain";
-  const spy = t.mock.method(childProcess, "execFileSync", (_, args) =>
-    args.includes("-w") ? "test-password" : '"acct"<blob>="test-user"');
+  const spy = t.mock.method(childProcess, "spawnSync", (_, args) =>
+    args.includes("-g")
+      ? { status: 0, stdout: "", stderr: 'password: "test-password"\n' }
+      : { status: 0, stdout: '"acct"<blob>="test-user"\n', stderr: "" });
   syncBuiltinESMExports();
   try {
     const loginUrl = moodle + "/login/index.php";

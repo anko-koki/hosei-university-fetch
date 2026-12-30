@@ -674,9 +674,17 @@ test("P2R2-F9: rejects control characters in passwords across all backends and r
     () =>
       loadCredentials("webclass", {
         backend: "keychain",
+        platform: "darwin",
         env: {},
         runtimeConfig: {},
-        exec: (_bin, args) => (args.includes("-w") ? "pw\ttab\n" : '"acct"<blob>="u1"\n'),
+        spawn: (_bin, args) =>
+          args.includes("-g")
+            ? {
+                status: 0,
+                stdout: "",
+                stderr: `password: 0x${Buffer.from("pw\ttab", "utf8").toString("hex")}\n`,
+              }
+            : { status: 0, stdout: '"acct"<blob>="u1"\n', stderr: "" },
       }),
     { code: "CREDENTIAL_FETCH_FAILED" }
   );

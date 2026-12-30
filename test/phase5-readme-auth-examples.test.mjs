@@ -734,7 +734,17 @@ test("W2A1-F4: README switches auth backend before auth-set examples and documen
     switchBlock.startLine < extractReadmeAuthSetBlock(readmeText, "moodle").startLine,
     "auth backend switch block must precede the moodle auth-set block"
   );
-  assert.match(readmeText, /Swift/);
+  assert.match(readmeText, /\/usr\/bin\/security/);
+  assert.doesNotMatch(readmeText, /\/usr\/bin\/swift/);
+  assert.match(readmeText, /Swift[^\n]*(?:不要|必要ありません)|(?:不要|必要ありません)[^\n]*Swift/);
+  assert.match(readmeText, /Xcode Command Line Tools/);
+  assert.match(readmeText, /vpn-credentials\.cjs set/);
+  assert.match(readmeText, /Hoppi VPN\.app/);
+  assert.match(readmeText, /Always Allow/);
+  assert.match(readmeText, /常に許可/);
+  assert.match(readmeText, /Chromium Safe Storage/);
+  assert.match(readmeText, /`cdp`/);
+  assert.match(readmeText, /browser-stop/);
   assert.match(readmeText, /libsecret-tools/);
   assert.match(
     readmeText,

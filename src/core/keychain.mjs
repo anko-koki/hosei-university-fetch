@@ -1,6 +1,6 @@
 import { fileURLToPath } from "node:url";
 import { execFileSync, spawnSync } from "node:child_process";
-import { debuglog } from "node:util";
+import { TextDecoder, debuglog } from "node:util";
 import {
   loadRuntimeConfig,
   resolveCommandAuthSourceConfig,
@@ -14,7 +14,12 @@ const APPLICATION_NAME = "university-fetch";
 const DEFAULT_SECRET_SERVICE_TIMEOUT_MS = 10000;
 const SUBPROCESS_KILL_SIGNAL = process.platform === "win32" ? "SIGTERM" : "SIGKILL";
 const DEFAULT_KEYCHAIN_TIMEOUT_MS = 10000;
+export const KEYCHAIN_MAX_PASSWORD_BYTES = 1536;
+export const KEYCHAIN_MAX_INTERACTIVE_LINE_BYTES = 4095;
+const KEYCHAIN_MAX_STALE_CLEANUP_ITERATIONS = 16;
+const KEYCHAIN_MAX_DELETE_ENTRIES = 50;
 const KEYCHAIN_ENV_KEYS = Object.freeze(["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL"]);
+const SECURITY_INTERACTIVE_SAFE_ARG_RE = /^[A-Za-z0-9._@:+][A-Za-z0-9._@:+/-]*$/;
 
 function keychainSecurityBin(platform = process.platform) {
   return platform === "darwin" ? "/usr/bin/security" : "security";
@@ -31,26 +36,309 @@ function buildKeychainSubprocessEnv(env = process.env) {
   return filtered;
 }
 
-function classifyKeychainError(err) {
-  if (!err) return { unavailable: false, reason: "not_found" };
-  const code = err.code;
+export function classifyKeychainError(err, { status, signal, stderr } = {}) {
+  if (!err && status === undefined && signal === undefined && stderr === undefined) {
+    return { unavailable: false, reason: "not_found" };
+  }
+  const code = err?.code;
+  const errStatus = typeof status === "number" ? status : err?.status;
+  const errSignal = signal ?? err?.signal;
+  const errStderr = String(stderr ?? err?.stderr ?? "");
+  const hasStderr = errStderr.length > 0;
+  const messageFallback = hasStderr ? "" : String(err?.message || "");
+
+  // 1. Process-level errors take precedence over anything echoed in argv.
   if (code === "ENOENT") return { unavailable: true, reason: "binary_not_found" };
-  if (code === "EACCES" || code === "EPERM") return { unavailable: true, reason: "permission_denied" };
-  if (code === "ETIMEDOUT" || err.killed || err.signal) return { unavailable: true, reason: "timeout" };
-  const stderr = String(err.stderr || "");
+  if (code === "EACCES" || code === "EPERM") {
+    return { unavailable: true, reason: "permission_denied" };
+  }
+  if (code === "ETIMEDOUT" || err?.killed === true || Boolean(errSignal)) {
+    return { unavailable: true, reason: "timeout" };
+  }
+
+  // 2. Explicit numeric exit statuses take precedence over diagnostic text.
+  if (errStatus === 44) return { unavailable: false, reason: "not_found" };
+  if (errStatus === 36) return { unavailable: true, reason: "keychain_locked" };
+  if (errStatus === 51 || errStatus === 128) {
+    return { unavailable: true, reason: "permission_denied" };
+  }
+
+  // 3. Diagnostic text is checked against stderr only. Only fall back to
+  // err.message when stderr is completely absent, and never match bare numeric
+  // codes there because Node echoes argv (including user-supplied usernames).
+  const diagnostic = hasStderr ? errStderr : messageFallback;
   if (
-    err.status === 44 ||
-    stderr.includes("The specified item could not be found in the keychain")
+    /The specified item could not be found in the keychain/i.test(diagnostic) ||
+    (hasStderr && /-25300/.test(diagnostic))
   ) {
     return { unavailable: false, reason: "not_found" };
   }
-  if (typeof err.status === "number" && err.status !== 0) {
-    return { unavailable: true, reason: "execution_failed" };
+  if (
+    /User interaction is not allowed|errSecInteractionNotAllowed|keychain.*locked/i.test(
+      diagnostic
+    ) ||
+    (hasStderr && /-25308/.test(diagnostic))
+  ) {
+    return { unavailable: true, reason: "keychain_locked" };
   }
-  if (String(err.message || "").includes("The specified item could not be found in the keychain")) {
-    return { unavailable: false, reason: "not_found" };
+  if (
+    /User canceled|errSecUserCanceled|errSecAuthFailed|permission denied|access.*denied|not authorized/i.test(
+      diagnostic
+    ) ||
+    (hasStderr && /-128|-25293/.test(diagnostic))
+  ) {
+    return { unavailable: true, reason: "permission_denied" };
   }
   return { unavailable: true, reason: "execution_failed" };
+}
+
+/**
+ * Parse the account attribute from `security find-generic-password` output.
+ * Handles both quoted printable ASCII and hex-encoded UTF-8 blobs.
+ */
+export function parseKeychainAccountOutput(output) {
+  const text = typeof output === "string" ? output : String(output ?? "");
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    const prefix = '"acct"<blob>=';
+    if (!line.startsWith(prefix)) continue;
+    const rest = line.slice(prefix.length);
+    if (rest.startsWith("0x")) {
+      const hex = rest.slice(2).split(/\s/, 1)[0];
+      if (!hex || hex.length % 2 !== 0 || !/^[0-9A-Fa-f]+$/.test(hex)) return null;
+      try {
+        return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Buffer.from(hex, "hex"));
+      } catch {
+        return null;
+      }
+    }
+    if (rest.length >= 2 && rest.startsWith('"') && rest.endsWith('"')) {
+      return rest.slice(1, -1);
+    }
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Parse the password line from `security find-generic-password -g` stderr.
+ *
+ * Printable ASCII secrets are printed as `password: "..."` (embedded quotes
+ * are preserved literally). UTF-8, backslash, and control-character secrets
+ * are printed as `password: 0x<hex>` with an optional trailing quoted preview.
+ */
+export function parseKeychainPasswordOutput(stderr) {
+  const text = typeof stderr === "string" ? stderr : String(stderr ?? "");
+  for (const rawLine of text.split("\n")) {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (!line.startsWith("password:")) continue;
+    const hexMatch = line.match(/^password:\s+0x([0-9A-Fa-f]+)(?:\s+"(?:.*)")?$/);
+    if (hexMatch) {
+      const hex = hexMatch[1];
+      if (hex.length % 2 !== 0) return null;
+      try {
+        return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+          Buffer.from(hex, "hex")
+        );
+      } catch {
+        return null;
+      }
+    }
+    const quotedMatch = line.match(/^password:\s+"(.*)"$/);
+    if (quotedMatch) {
+      return quotedMatch[1];
+    }
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Tokenize an argument for `/usr/bin/security -i`.
+ *
+ * macOS `security -i` performs shell-like tokenization that supports double
+ * quotes and backslash escapes (verified with a disposable service probe).
+ * Printable tokens matching a conservative safe set are emitted bare; all
+ * other values are wrapped in double quotes with `\` and `"` escaped, which
+ * preserves spaces, quotes, backslashes, `$`, `#`, `;`, `=`, and UTF-8
+ * characters. Control characters are rejected because interactive commands
+ * are line-delimited.
+ */
+export function formatSecurityInteractiveArg(value) {
+  if (typeof value !== "string") {
+    throw new UniversityFetchError("INVALID_ARGUMENT", "Keychain argument must be a string.");
+  }
+  if (CONTROL_CHAR_RE.test(value)) {
+    throw new UniversityFetchError(
+      "INVALID_ARGUMENT",
+      "Keychain argument must not contain control characters."
+    );
+  }
+  if (SECURITY_INTERACTIVE_SAFE_ARG_RE.test(value)) return value;
+  return `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+
+/**
+ * Build a single `/usr/bin/security -i` command that stores a generic password.
+ * The password is UTF-8 hex encoded with `-X` so it is never present as
+ * plaintext in argv and cannot break the interactive line parser.
+ */
+export function buildSecurityAddCommand({ service, username, password } = {}) {
+  if (typeof service !== "string" || !service) {
+    throw new UniversityFetchError("INVALID_ARGUMENT", "Keychain service must be a non-empty string.");
+  }
+  if (typeof username !== "string" || !username) {
+    throw new UniversityFetchError("INVALID_ARGUMENT", "Username must be a non-empty string.");
+  }
+  if (typeof password !== "string" || !password) {
+    throw new UniversityFetchError("INVALID_ARGUMENT", "Password must be a non-empty string.");
+  }
+  if (Buffer.byteLength(password, "utf8") > KEYCHAIN_MAX_PASSWORD_BYTES) {
+    throw new UniversityFetchError(
+      "INVALID_ARGUMENT",
+      `Password exceeds the maximum length supported by macOS Keychain storage (${KEYCHAIN_MAX_PASSWORD_BYTES} UTF-8 bytes).`
+    );
+  }
+  const hexPassword = Buffer.from(password, "utf8").toString("hex");
+  const accountArg = formatSecurityInteractiveArg(username);
+  const command = `add-generic-password -U -s ${formatSecurityInteractiveArg(service)} -a ${accountArg} -X ${hexPassword}\n`;
+  if (Buffer.byteLength(command, "utf8") > KEYCHAIN_MAX_INTERACTIVE_LINE_BYTES) {
+    throw new UniversityFetchError(
+      "INVALID_ARGUMENT",
+      `Keychain interactive command exceeds the maximum line length supported by macOS security -i (${KEYCHAIN_MAX_INTERACTIVE_LINE_BYTES} UTF-8 bytes). Use a shorter username.`
+    );
+  }
+  return command;
+}
+
+function keychainGuidance(source, reason) {
+  switch (reason) {
+    case "keychain_locked":
+      return `Unlock the login Keychain (for example: \`security unlock-keychain\`) and retry, or run \`university-fetch login --source ${source}\` to sign in manually.`;
+    case "permission_denied":
+      return `Allow /usr/bin/security to access the Keychain item when prompted, or re-register credentials with \`university-fetch auth-clear --source ${source}\` and \`university-fetch auth-set --source ${source} --username <id>\`, or run \`university-fetch login --source ${source}\`.`;
+    case "timeout":
+      return `Unlock the login Keychain (for example: \`security unlock-keychain\`) and retry, or run \`university-fetch login --source ${source}\` to sign in manually.`;
+    case "binary_not_found":
+      return `Verify that /usr/bin/security exists on this macOS system, or run \`university-fetch login --source ${source}\` to sign in manually.`;
+    default:
+      return `Run \`university-fetch auth-clear --source ${source}\` and re-register with \`university-fetch auth-set --source ${source} --username <id>\`, or run \`university-fetch login --source ${source}\`.`;
+  }
+}
+
+function isKeychainUnavailableReason(reason) {
+  return (
+    reason === "keychain_locked" ||
+    reason === "permission_denied" ||
+    reason === "timeout" ||
+    reason === "binary_not_found"
+  );
+}
+
+function makeKeychainLoadError(source, reason) {
+  const unavailable = isKeychainUnavailableReason(reason);
+  const label = unavailable
+    ? `macOS Keychain is unavailable for ${source}`
+    : `Failed to read credentials for ${source} from macOS Keychain`;
+  return new UniversityFetchError(
+    unavailable ? "CREDENTIAL_BACKEND_UNAVAILABLE" : "CREDENTIAL_FETCH_FAILED",
+    `${label}. ${keychainGuidance(source, reason)}`,
+    { source, backend: "keychain", reason }
+  );
+}
+
+function makeKeychainSaveError(source, reason) {
+  const unavailable = isKeychainUnavailableReason(reason);
+  const label = unavailable
+    ? `macOS Keychain is unavailable for ${source}`
+    : `Failed to store credentials for ${source} in macOS Keychain`;
+  return new UniversityFetchError(
+    unavailable ? "CREDENTIAL_BACKEND_UNAVAILABLE" : "CREDENTIAL_STORE_FAILED",
+    `${label}. ${keychainGuidance(source, reason)}`,
+    { source, backend: "keychain", reason }
+  );
+}
+
+function makeKeychainDeleteError(source, reason) {
+  const unavailable = isKeychainUnavailableReason(reason);
+  const label = unavailable
+    ? `macOS Keychain is unavailable for ${source}`
+    : `Failed to delete credentials for ${source} from macOS Keychain`;
+  return new UniversityFetchError(
+    unavailable ? "CREDENTIAL_BACKEND_UNAVAILABLE" : "CREDENTIAL_STORE_FAILED",
+    `${label}. ${keychainGuidance(source, reason)}`,
+    { source, backend: "keychain", reason }
+  );
+}
+
+function makeKeychainObsoleteDeleteError(source, reason) {
+  const unavailable = isKeychainUnavailableReason(reason);
+  const label = unavailable
+    ? `Saved the new ${source} credential in macOS Keychain, but could not remove the obsolete entry because macOS Keychain is unavailable`
+    : `Saved the new ${source} credential in macOS Keychain, but failed to remove the obsolete entry`;
+  return new UniversityFetchError(
+    unavailable ? "CREDENTIAL_BACKEND_UNAVAILABLE" : "CREDENTIAL_STORE_FAILED",
+    `${label}. Run \`university-fetch auth-clear --source ${source}\` before saving again.`,
+    { source, backend: "keychain", reason }
+  );
+}
+
+function makeKeychainInvalidExistingMetadataError(source) {
+  return new UniversityFetchError(
+    "CREDENTIAL_STORE_FAILED",
+    `Existing ${source} credential metadata in macOS Keychain is invalid or unusable. Run \`university-fetch auth-clear --source ${source}\` before saving again.`,
+    { source, backend: "keychain", reason: "invalid_existing_metadata" }
+  );
+}
+
+function makeKeychainDuplicateCleanupError(source, reason) {
+  const detail =
+    reason === "cleanup_limit_exceeded"
+      ? "the number of duplicate entries exceeded the safe automatic cleanup limit"
+      : "an account entry could not be removed or kept reappearing";
+  return new UniversityFetchError(
+    "CREDENTIAL_STORE_FAILED",
+    `Saved the new ${source} credential in macOS Keychain, but multiple or conflicting Keychain entries remain for this service because ${detail}. Run \`university-fetch auth-clear --source ${source}\` to remove the duplicate entries before saving again.`,
+    { source, backend: "keychain", reason }
+  );
+}
+
+function makeKeychainPostSaveVerificationError(source, reason) {
+  if (isKeychainUnavailableReason(reason)) {
+    return new UniversityFetchError(
+      "CREDENTIAL_BACKEND_UNAVAILABLE",
+      `Saved the new ${source} credential in macOS Keychain, but could not verify the active entry because macOS Keychain is unavailable. ${keychainGuidance(source, reason)}`,
+      { source, backend: "keychain", reason }
+    );
+  }
+  return new UniversityFetchError(
+    "CREDENTIAL_STORE_FAILED",
+    `Saved the new ${source} credential in macOS Keychain, but could not verify the active entry. Run \`university-fetch auth-set --source ${source} --username <id>\` again.`,
+    { source, backend: "keychain", reason }
+  );
+}
+
+function keychainInteractiveSpawnFailed(res) {
+  if (!res) return true;
+  return Boolean(
+    res.error ||
+      res.signal ||
+      res.status !== 0 ||
+      String(res.stderr || "").trim().length > 0
+  );
+}
+
+function keychainCommandFailed(res) {
+  if (!res) return true;
+  return Boolean(res.error || res.signal || res.status !== 0);
+}
+
+function keychainResultInfo(res) {
+  return classifyKeychainError(res?.error, {
+    status: typeof res?.status === "number" ? res.status : undefined,
+    signal: res?.signal ?? undefined,
+    stderr: String(res?.stderr ?? ""),
+  });
 }
 const SECRET_SERVICE_MAX_BUFFER = 256 * 1024;
 const SECRET_SERVICE_MAX_PASSWORD_BYTES = 8191;
@@ -667,9 +955,8 @@ export function saveCredentials(
     platform = process.platform,
     env = process.env,
     runtimeConfig,
-    exec = execFileSync,
     spawn = spawnSync,
-    timeoutMs = DEFAULT_SECRET_SERVICE_TIMEOUT_MS,
+    timeoutMs,
   } = {}
 ) {
   assertValidSource(source);
@@ -681,6 +968,7 @@ export function saveCredentials(
 
   const service = serviceName(source);
   if (backend === "secret_service") {
+    const secretServiceTimeoutMs = timeoutMs ?? DEFAULT_SECRET_SERVICE_TIMEOUT_MS;
     if (Buffer.byteLength(password, "utf8") > SECRET_SERVICE_MAX_PASSWORD_BYTES) {
       throw new UniversityFetchError(
         "INVALID_ARGUMENT",
@@ -688,7 +976,11 @@ export function saveCredentials(
         { source, backend: "secret_service" }
       );
     }
-    const existing = searchSecretServiceEntries(source, { env, spawn, timeoutMs });
+    const existing = searchSecretServiceEntries(source, {
+      env,
+      spawn,
+      timeoutMs: secretServiceTimeoutMs,
+    });
     if (existing.invalid) {
       throw new UniversityFetchError(
         "CREDENTIAL_STORE_FAILED",
@@ -718,7 +1010,14 @@ export function saveCredentials(
         "username",
         cleanUsername,
       ],
-      { source, env, spawn, timeoutMs, input: password, op: "store" }
+      {
+        source,
+        env,
+        spawn,
+        timeoutMs: secretServiceTimeoutMs,
+        input: password,
+        op: "store",
+      }
     );
     if (storeRes.status !== 0 || String(storeRes.stderr || "").length !== 0) {
       const unavailable = classifySecretServiceError(null, {
@@ -741,7 +1040,7 @@ export function saveCredentials(
       if (oldUsername === cleanUsername || oldUsername.includes("\0")) continue;
       const clearRes = runSecretTool(
         ["clear", "--", "service", service, "application", APPLICATION_NAME, "username", oldUsername],
-        { source, env, spawn, timeoutMs, op: "clear" }
+        { source, env, spawn, timeoutMs: secretServiceTimeoutMs, op: "clear" }
       );
       if (clearRes.status !== 0) {
         const unavailable = classifySecretServiceError(null, {
@@ -764,19 +1063,149 @@ export function saveCredentials(
   }
 
   assertNoChildProcessDebug(env);
-  try {
-    exec("/usr/bin/swift", [fileURLToPath(new URL("../../scripts/store-keychain.swift", import.meta.url))], {
-      input: JSON.stringify({ service, username: cleanUsername, password }),
-      shell: false,
-      env: buildKeychainSubprocessEnv(env),
-      timeout: DEFAULT_KEYCHAIN_TIMEOUT_MS,
-      killSignal: SUBPROCESS_KILL_SIGNAL,
-      stdio: ["pipe", "ignore", "ignore"],
-    });
-  } catch {
-    throw new Error("Failed to update Keychain credential.");
+  if (Buffer.byteLength(password, "utf8") > KEYCHAIN_MAX_PASSWORD_BYTES) {
+    throw new UniversityFetchError(
+      "INVALID_ARGUMENT",
+      `Password exceeds the maximum length supported by macOS Keychain storage (${KEYCHAIN_MAX_PASSWORD_BYTES} UTF-8 bytes).`,
+      { source, backend: "keychain" }
+    );
   }
-  return { source, username: cleanUsername, stored: true, backend: "keychain" };
+  // Build and validate the complete `security -i` line BEFORE spawning any
+  // subprocess so overlong usernames/passwords fail with INVALID_ARGUMENT.
+  const command = buildSecurityAddCommand({
+    service,
+    username: cleanUsername,
+    password,
+  });
+
+  const securityBin = keychainSecurityBin(platform);
+  const kcEnv = buildKeychainSubprocessEnv(env);
+  const kcBaseOpts = {
+    encoding: "utf8",
+    shell: false,
+    env: kcEnv,
+    timeout: timeoutMs ?? DEFAULT_KEYCHAIN_TIMEOUT_MS,
+    killSignal: SUBPROCESS_KILL_SIGNAL,
+  };
+  const lookupOpts = { ...kcBaseOpts, stdio: ["ignore", "pipe", "pipe"] };
+  const saveOpts = { ...kcBaseOpts, stdio: ["pipe", "pipe", "pipe"] };
+  const deleteOpts = { ...kcBaseOpts, stdio: ["ignore", "pipe", "pipe"] };
+
+  // Step 1: discover any existing account for this service before mutating.
+  let lookupRes;
+  try {
+    lookupRes = spawn(securityBin, ["find-generic-password", "-s", service], lookupOpts);
+  } catch (err) {
+    throw makeKeychainSaveError(source, classifyKeychainError(err).reason);
+  }
+  let existingUsername = null;
+  if (keychainCommandFailed(lookupRes)) {
+    const info = keychainResultInfo(lookupRes);
+    if (info.reason !== "not_found") {
+      throw makeKeychainSaveError(source, info.reason);
+    }
+  } else {
+    existingUsername = parseKeychainAccountOutput(lookupRes?.stdout);
+    if (
+      !existingUsername ||
+      CONTROL_CHAR_RE.test(existingUsername) ||
+      existingUsername.startsWith("-")
+    ) {
+      throw makeKeychainInvalidExistingMetadataError(source);
+    }
+  }
+
+  // Step 2: store the new/updated credential via `/usr/bin/security -i`.
+  // Password is sent as UTF-8 hex via stdin; argv is strictly ["-i"].
+  let saveRes;
+  try {
+    saveRes = spawn(securityBin, ["-i"], { ...saveOpts, input: command });
+  } catch (err) {
+    throw makeKeychainSaveError(source, classifyKeychainError(err).reason);
+  }
+  if (keychainInteractiveSpawnFailed(saveRes)) {
+    // `/usr/bin/security -i` may exit 0 even when a subcommand failed, so any
+    // non-empty stderr is treated as failure too. Never expose raw stderr.
+    throw makeKeychainSaveError(source, keychainResultInfo(saveRes).reason);
+  }
+
+  // Step 3: only after the new item is safely stored, remove obsolete or
+  // duplicate account entries and verify cleanUsername is the effective entry.
+  const deletedAccounts = new Set();
+  let pendingStale =
+    existingUsername && existingUsername !== cleanUsername ? existingUsername : null;
+  for (
+    let iteration = 0;
+    iteration < KEYCHAIN_MAX_STALE_CLEANUP_ITERATIONS;
+    iteration += 1
+  ) {
+    if (pendingStale !== null) {
+      if (
+        pendingStale === cleanUsername ||
+        deletedAccounts.has(pendingStale) ||
+        CONTROL_CHAR_RE.test(pendingStale) ||
+        pendingStale.startsWith("-")
+      ) {
+        throw makeKeychainDuplicateCleanupError(source, "duplicate_entries");
+      }
+      let deleteRes;
+      try {
+        deleteRes = spawn(
+          securityBin,
+          ["delete-generic-password", "-s", service, "-a", pendingStale],
+          deleteOpts
+        );
+      } catch (err) {
+        const info = classifyKeychainError(err);
+        if (info.reason !== "not_found") {
+          throw makeKeychainObsoleteDeleteError(source, info.reason);
+        }
+        deleteRes = null;
+      }
+      if (deleteRes !== null && keychainCommandFailed(deleteRes)) {
+        const info = keychainResultInfo(deleteRes);
+        if (info.reason !== "not_found") {
+          throw makeKeychainObsoleteDeleteError(source, info.reason);
+        }
+      }
+      deletedAccounts.add(pendingStale);
+      pendingStale = null;
+    }
+
+    let verifyRes;
+    try {
+      verifyRes = spawn(securityBin, ["find-generic-password", "-s", service], lookupOpts);
+    } catch (err) {
+      const info = classifyKeychainError(err);
+      throw makeKeychainPostSaveVerificationError(
+        source,
+        info.reason === "not_found" ? "verification_failed" : info.reason
+      );
+    }
+    if (keychainCommandFailed(verifyRes)) {
+      const info = keychainResultInfo(verifyRes);
+      throw makeKeychainPostSaveVerificationError(
+        source,
+        info.reason === "not_found" ? "verification_failed" : info.reason
+      );
+    }
+    const verifiedUsername = parseKeychainAccountOutput(verifyRes?.stdout);
+    if (
+      !verifiedUsername ||
+      CONTROL_CHAR_RE.test(verifiedUsername) ||
+      verifiedUsername.startsWith("-")
+    ) {
+      throw makeKeychainInvalidExistingMetadataError(source);
+    }
+    if (verifiedUsername === cleanUsername) {
+      return { source, username: cleanUsername, stored: true, backend: "keychain" };
+    }
+    if (deletedAccounts.has(verifiedUsername)) {
+      throw makeKeychainDuplicateCleanupError(source, "duplicate_entries");
+    }
+    pendingStale = verifiedUsername;
+  }
+  throw makeKeychainDuplicateCleanupError(source, "cleanup_limit_exceeded");
 }
 
 /**
@@ -789,7 +1218,8 @@ export function loadCredentials(source, options = {}) {
     platform = process.platform,
     env = process.env,
     runtimeConfig,
-    exec = execFileSync,
+    spawn = spawnSync,
+    timeoutMs,
   } = options;
   const cfg = runtimeConfig ?? loadRuntimeConfig({ env }).data;
   const backend = resolveCredentialBackend({ backend: explicitBackend, platform, env, runtimeConfig: cfg });
@@ -813,29 +1243,26 @@ export function loadCredentials(source, options = {}) {
     encoding: "utf8",
     shell: false,
     env: kcEnv,
-    timeout: DEFAULT_KEYCHAIN_TIMEOUT_MS,
+    timeout: timeoutMs ?? DEFAULT_KEYCHAIN_TIMEOUT_MS,
     killSignal: SUBPROCESS_KILL_SIGNAL,
     stdio: ["ignore", "pipe", "pipe"],
   };
   const service = serviceName(source);
-  let username;
-  let password;
+  let metaRes;
   try {
-    const meta = exec(securityBin, ["find-generic-password", "-s", service], kcOpts);
-    const acctMatch = meta.match(/"acct"<blob>="([^"]*)"/);
-    username = acctMatch ? acctMatch[1] : "";
-    if (!username) return null;
-
-    password = exec(
-      securityBin,
-      ["find-generic-password", "-s", service, "-a", username, "-w"],
-      kcOpts
-    ).replace(/\r?\n$/, "");
-
-    if (!password) return null;
-  } catch {
-    return null;
+    metaRes = spawn(securityBin, ["find-generic-password", "-s", service], kcOpts);
+  } catch (err) {
+    const info = classifyKeychainError(err);
+    if (info.reason === "not_found") return null;
+    throw makeKeychainLoadError(source, info.reason);
   }
+  if (keychainCommandFailed(metaRes)) {
+    const info = keychainResultInfo(metaRes);
+    if (info.reason === "not_found") return null;
+    throw makeKeychainLoadError(source, info.reason);
+  }
+  const username = parseKeychainAccountOutput(metaRes?.stdout) || "";
+  if (!username) return null;
   if (CONTROL_CHAR_RE.test(username)) {
     throw new UniversityFetchError(
       "CREDENTIAL_FETCH_FAILED",
@@ -843,6 +1270,33 @@ export function loadCredentials(source, options = {}) {
       { source, backend: "keychain" }
     );
   }
+
+  let secretRes;
+  try {
+    secretRes = spawn(
+      securityBin,
+      ["find-generic-password", "-s", service, "-a", username, "-g"],
+      kcOpts
+    );
+  } catch (err) {
+    const info = classifyKeychainError(err);
+    if (info.reason === "not_found") return null;
+    throw makeKeychainLoadError(source, info.reason);
+  }
+  if (keychainCommandFailed(secretRes)) {
+    const info = keychainResultInfo(secretRes);
+    if (info.reason === "not_found") return null;
+    throw makeKeychainLoadError(source, info.reason);
+  }
+  const password = parseKeychainPasswordOutput(secretRes?.stderr);
+  if (password === null) {
+    throw new UniversityFetchError(
+      "CREDENTIAL_FETCH_FAILED",
+      `macOS Keychain returned an invalid secret format for ${source}.`,
+      { source, backend: "keychain" }
+    );
+  }
+  if (!password) return null;
   assertValidPassword(password, {
     code: "CREDENTIAL_FETCH_FAILED",
     message: `macOS Keychain returned an invalid secret format for ${source}.`,
@@ -857,9 +1311,8 @@ export function deleteCredentials(
     platform = process.platform,
     env = process.env,
     runtimeConfig,
-    exec = execFileSync,
     spawn = spawnSync,
-    timeoutMs = DEFAULT_SECRET_SERVICE_TIMEOUT_MS,
+    timeoutMs,
   } = {}
 ) {
   assertValidSource(source);
@@ -868,16 +1321,25 @@ export function deleteCredentials(
 
   const service = serviceName(source);
   if (backend === "secret_service") {
-    const existing = searchSecretServiceEntries(source, { env, spawn, timeoutMs });
+    const secretServiceTimeoutMs = timeoutMs ?? DEFAULT_SECRET_SERVICE_TIMEOUT_MS;
+    const existing = searchSecretServiceEntries(source, {
+      env,
+      spawn,
+      timeoutMs: secretServiceTimeoutMs,
+    });
     if (!existing.invalid && !existing.ambiguous && !existing.hasEntries && existing.usernames.length === 0) {
       return { source, deleted: false, backend: "secret_service" };
     }
     const clearRes = runSecretTool(
       ["clear", "--", "service", service, "application", APPLICATION_NAME],
-      { source, env, spawn, timeoutMs, op: "clear" }
+      { source, env, spawn, timeoutMs: secretServiceTimeoutMs, op: "clear" }
     );
     if (clearRes.status === 1 && !clearRes.stderr.trim()) {
-      const remaining = searchSecretServiceEntries(source, { env, spawn, timeoutMs });
+      const remaining = searchSecretServiceEntries(source, {
+        env,
+        spawn,
+        timeoutMs: secretServiceTimeoutMs,
+      });
       if (!remaining.invalid && !remaining.ambiguous && !remaining.hasEntries && remaining.usernames.length === 0) {
         return { source, deleted: false, backend: "secret_service" };
       }
@@ -893,18 +1355,58 @@ export function deleteCredentials(
   }
 
   assertNoChildProcessDebug(env);
-  try {
-    exec(keychainSecurityBin(platform), ["delete-generic-password", "-s", service], {
-      shell: false,
-      env: buildKeychainSubprocessEnv(env),
-      timeout: DEFAULT_KEYCHAIN_TIMEOUT_MS,
-      killSignal: SUBPROCESS_KILL_SIGNAL,
-      stdio: "ignore",
-    });
-    return { source, deleted: true, backend: "keychain" };
-  } catch {
-    return { source, deleted: false, backend: "keychain" };
+  const securityBin = keychainSecurityBin(platform);
+  const kcOpts = {
+    encoding: "utf8",
+    shell: false,
+    env: buildKeychainSubprocessEnv(env),
+    timeout: timeoutMs ?? DEFAULT_KEYCHAIN_TIMEOUT_MS,
+    killSignal: SUBPROCESS_KILL_SIGNAL,
+    stdio: ["ignore", "pipe", "pipe"],
+  };
+  let deletedCount = 0;
+  for (let attempt = 0; attempt < KEYCHAIN_MAX_DELETE_ENTRIES; attempt += 1) {
+    let res;
+    try {
+      res = spawn(securityBin, ["delete-generic-password", "-s", service], kcOpts);
+    } catch (err) {
+      const info = classifyKeychainError(err);
+      if (info.reason === "not_found") {
+        return { source, deleted: deletedCount > 0, backend: "keychain" };
+      }
+      throw makeKeychainDeleteError(source, info.reason);
+    }
+    if (keychainCommandFailed(res)) {
+      const info = keychainResultInfo(res);
+      if (info.reason === "not_found") {
+        return { source, deleted: deletedCount > 0, backend: "keychain" };
+      }
+      throw makeKeychainDeleteError(source, info.reason);
+    }
+    deletedCount += 1;
   }
+  let checkRes;
+  try {
+    checkRes = spawn(securityBin, ["find-generic-password", "-s", service], kcOpts);
+  } catch (err) {
+    const info = classifyKeychainError(err);
+    if (info.reason === "not_found") {
+      return { source, deleted: deletedCount > 0, backend: "keychain" };
+    }
+    throw makeKeychainDeleteError(source, info.reason);
+  }
+  if (keychainCommandFailed(checkRes)) {
+    const info = keychainResultInfo(checkRes);
+    if (info.reason === "not_found") {
+      return { source, deleted: deletedCount > 0, backend: "keychain" };
+    }
+    throw makeKeychainDeleteError(source, info.reason);
+  }
+  throw new UniversityFetchError(
+    "CREDENTIAL_STORE_FAILED",
+    `Failed to delete credentials for ${source} from macOS Keychain: more than ${KEYCHAIN_MAX_DELETE_ENTRIES} entries remained. Run \`university-fetch auth-clear --source ${source}\` again.`,
+    { source, backend: "keychain", reason: "delete_limit_exceeded" }
+  );
 }
 
 export function getAuthStatus({
@@ -914,10 +1416,12 @@ export function getAuthStatus({
   runtimeConfig,
   exec = execFileSync,
   spawn = spawnSync,
-  timeoutMs = DEFAULT_SECRET_SERVICE_TIMEOUT_MS,
+  timeoutMs,
 } = {}) {
   const cfg = runtimeConfig ?? loadRuntimeConfig({ env }).data;
   const backend = resolveCredentialBackend({ backend: explicitBackend, platform, env, runtimeConfig: cfg });
+  const secretServiceTimeoutMs = timeoutMs ?? DEFAULT_SECRET_SERVICE_TIMEOUT_MS;
+  const keychainTimeoutMs = timeoutMs ?? DEFAULT_KEYCHAIN_TIMEOUT_MS;
   const result = {};
 
   if (backend === "none") {
@@ -963,7 +1467,11 @@ export function getAuthStatus({
   if (backend === "secret_service") {
     for (const src of LMS_SOURCES) {
       try {
-        const parsed = searchSecretServiceEntries(src, { env, spawn, timeoutMs });
+        const parsed = searchSecretServiceEntries(src, {
+          env,
+          spawn,
+          timeoutMs: secretServiceTimeoutMs,
+        });
         if (parsed.usernames.length > 1 || parsed.usernameCount > 1) {
           result[src] = {
             configured: false,
@@ -1033,12 +1541,13 @@ export function getAuthStatus({
         encoding: "utf8",
         shell: false,
         env: kcEnv,
-        timeout: DEFAULT_KEYCHAIN_TIMEOUT_MS,
+        timeout: keychainTimeoutMs,
         killSignal: SUBPROCESS_KILL_SIGNAL,
         stdio: ["ignore", "pipe", "pipe"],
       });
-      const acctMatch = meta.match(/"acct"<blob>="([^"]*)"/);
-      const username = acctMatch?.[1] && !CONTROL_CHAR_RE.test(acctMatch[1]) ? acctMatch[1] : null;
+      const parsedUsername = parseKeychainAccountOutput(meta);
+      const username =
+        parsedUsername && !CONTROL_CHAR_RE.test(parsedUsername) ? parsedUsername : null;
       result[src] = {
         configured: Boolean(username),
         username,

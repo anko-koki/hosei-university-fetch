@@ -817,7 +817,7 @@ test("P3R2-F13: keychain classifies SecKeychainSearchCopyNext interaction failur
     },
   });
   assert.equal(res.webclass.available, false);
-  assert.equal(res.webclass.reason, "execution_failed");
+  assert.equal(res.webclass.reason, "keychain_locked");
 
   const notFound = getAuthStatus({
     backend: "keychain",

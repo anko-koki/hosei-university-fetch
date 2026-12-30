@@ -55,8 +55,8 @@ Antigravity / Codex / Claude Desktop など特定の AI 製品に依存せず、
 - **qpdf**（PDF ページツリー検証に使用）
 - **lsof** と **ps**（`procps`。専用 Chromium ブラウザの所有権確認に使用。Linux では `sudo apt-get install -y lsof procps` で導入できる `lsof` と `procps` パッケージが必要。macOS は標準の `/usr/sbin/lsof` と `/bin/ps` を使用）
 - **Python 3.8+** の `python3`（`university-fetch` 本体の CLI / MCP サーバー用。`UNIVERSITY_FETCH_PYTHON` または `runtime.json` の `python_bin` で変更可能）
-- **Swift ツールチェーン**（任意: macOS の `keychain` 認証バックエンドで `auth-set` / `auth-clear` を使用する場合に必要。`/usr/bin/swift` を使用）
 - **libsecret-tools**（任意: Linux の `secret_service` 認証バックエンドで `auth-set` / `auth-clear` を使用する場合に必要。`sudo apt-get install -y libsecret-tools` で導入）
+- macOS の `keychain` 認証バックエンドは標準の `/usr/bin/security` のみを使用するため、Swift ツールチェーンや Xcode Command Line Tools は不要です。
 
 ```bash
 # macOS
@@ -153,7 +153,7 @@ CLI ワークフローでは `browser.transport` を変更せず、既定の `cd
 
 | バックエンド | 既定 OS / 用途 | 概要 |
 | --- | --- | --- |
-| `keychain` | **macOS 既定** | macOS Keychain に保存（`auth-set` / `auth-clear` 対応） |
+| `keychain` | **macOS 既定** | macOS Keychain に保存（`auth-set` / `auth-clear` 対応。保存・取得とも標準の `/usr/bin/security` を使用し Swift / Xcode Command Line Tools は不要） |
 | `none` | **Linux 既定** | 専用ブラウザでの手動ログインのみ（`university-fetch login`） |
 | `secret_service` | Linux オプション | libsecret / D-Bus Secret Service（ヘッドレス/WSL2 では利用不可の場合あり） |
 | `command` | 共通オプション | 外部コマンド（例: `op`、`pass`、`bw` 等）から動的取得 |
@@ -164,7 +164,7 @@ CLI ワークフローでは `browser.transport` を変更せず、既定の `cd
 university-fetch auth-status --pretty
 ```
 
-非対話 `init --yes --backend none` 等で `auth.backend` が `none` になっている場合、`auth-set` で資格情報を登録する前に利用するバックエンドへ切り替えてください。`keychain`（macOS）は Swift ツールチェーン（`/usr/bin/swift`）、`secret_service`（Linux の Secret Service 利用可能環境）は `libsecret-tools`（`secret-tool`）が必要です。`auth.backend` が `none` のまま手動ログインのみで運用する場合は `auth-set` は不要です。
+非対話 `init --yes --backend none` 等で `auth.backend` が `none` になっている場合、`auth-set` で資格情報を登録する前に利用するバックエンドへ切り替えてください。`keychain`（macOS）は保存・取得の両方で標準の `/usr/bin/security` を使用します（Swift ツールチェーンや Xcode Command Line Tools は `auth-set` / `auth-clear` に不要です）。`secret_service`（Linux の Secret Service 利用可能環境）は `libsecret-tools`（`secret-tool`）が必要です。`auth.backend` が `none` のまま手動ログインのみで運用する場合は `auth-set` は不要です。
 
 ```bash
 # macOS
@@ -198,6 +198,12 @@ STUDENT_ID="your-student-id"
 
 自動ログインにはサーキットブレーカーがあり、連続失敗時は資格情報の送信を停止します。
 
+### macOS Keychain の注意点
+
+- macOS の `keychain` バックエンドは資格情報の保存（`auth-set` / `auth-clear`）と取得の両方に標準の `/usr/bin/security` を使用します。Swift ツールチェーンや Xcode Command Line Tools は必要ありません。
+- **VPN 資格情報（`vpn.mode: helper` で `hoppi-vpn-helper` を使う場合）**: 初回登録は `hoppi-vpn-helper` の CLI（`vpn-credentials.cjs set`）から行うと、登録直後から `/usr/bin/security` が信頼された状態になります。`Hoppi VPN.app` から登録した場合は、初回の CLI 利用時に macOS が `/usr/bin/security` へのアクセス許可（「常に許可」/ Always Allow）を求めることがあります。
+- **専用 Chromium（`Chromium Safe Storage`）**: CLI は既定の `cdp` トランスポートで稼働中の専用ブラウザを再利用するため、通常のコマンド実行では確認ダイアログは出ません。ただし初回起動時、再起動後（`university-fetch browser-stop` の後を含む）、または Playwright Chromium の更新後は、macOS の `Chromium Safe Storage` 確認ダイアログが表示されることがあります。
+
 ## VPN ヘルパーと CIS Moodle 接続
 
 **CIS Moodle（`moodle`）は情報科学部（CIS）向けの機能です。** 学外から CIS Moodle にアクセスする場合は、大学の VPN 接続または別途構成する VPN ヘルパーが必要です。`runtime.json` の `vpn.mode`（または `university-fetch config set vpn.mode external` のように指定）で動作を選択できます。通常のローカル macOS / Linux / WSL2 環境では、OS 側 VPN や学内ネットワークをそのまま利用できる **`vpn.mode: external` を推奨**します。
@@ -212,7 +218,7 @@ STUDENT_ID="your-student-id"
 - `disabled` は「VPN を使わない」設定ではなく「CIS Moodle 機能自体を使わない」設定です。学内ネットワーク利用時や OS 側 VPN 接続時に `disabled` を設定すると CIS Moodle にアクセスできなくなります。
 - **Linux 向け VPN ヘルパー（独立リポジトリ [anko-koki/hoppi-vpn-helper](https://github.com/anko-koki/hoppi-vpn-helper) の [`linux/`](https://github.com/anko-koki/hoppi-vpn-helper/tree/main/linux)）は、OCI の Instance Principal 環境（OCI Python SDK 導入済み）向けです。** このヘルパーは systemd と特権ネットワーク操作（ルート権限でのトンネル・経路設定）を前提とし、**Python 3.11+** が必要であり、OCI 環境を持たない通常のローカル PC での利用を想定していません。通常のローカル macOS / Linux / WSL2 では `external` を使用してください。
 - **`oci_vault` 認証バックエンド単体（VPN ヘルパーを使わない構成）が必要とするのは、OCI の Instance Principal 環境と OCI Python SDK のみです。** systemd や特権ネットワーク操作は必要ありません。OCI 環境を持たない通常のローカル PC では `command` や `keychain` / `secret_service` など他の認証バックエンドを使用してください。
-- **macOS 向け VPN ヘルパーはこのリポジトリに同梱されていません。** macOS で `helper` モードを使う場合は、独立リポジトリ [anko-koki/hoppi-vpn-helper](https://github.com/anko-koki/hoppi-vpn-helper) の [`macos/`](https://github.com/anko-koki/hoppi-vpn-helper/tree/main/macos)（v1.2.4 以降、[Releases](https://github.com/anko-koki/hoppi-vpn-helper/releases) から入手）を別途インストールしてください。macOS の `helper` モードは macOS Keychain（`university-fetch:vpn`、存在しない場合は `local.hoppiidesk.app.vpn` にフォールバック）に保存された VPN 資格情報を参照できます。
+- **macOS 向け VPN ヘルパーはこのリポジトリに同梱されていません。** macOS で `helper` モードを使う場合は、独立リポジトリ [anko-koki/hoppi-vpn-helper](https://github.com/anko-koki/hoppi-vpn-helper) の [`macos/`](https://github.com/anko-koki/hoppi-vpn-helper/tree/main/macos)（v1.2.4 以降、[Releases](https://github.com/anko-koki/hoppi-vpn-helper/releases) から入手）を別途インストールしてください。macOS の `helper` モードは macOS Keychain（`university-fetch:vpn`、存在しない場合は `local.hoppiidesk.app.vpn` にフォールバック）に保存された VPN 資格情報を参照できます。VPN 資格情報は `hoppi-vpn-helper` の CLI（`vpn-credentials.cjs set`）から登録すると `/usr/bin/security` が最初から信頼されます。`Hoppi VPN.app` から登録した場合は、初回の CLI 利用時に macOS が `/usr/bin/security` への「常に許可」（Always Allow）を求めることがあります。
 
 VPN ヘルパーのセットアップ・更新手順は、macOS・Linux ともに独立リポジトリ [anko-koki/hoppi-vpn-helper](https://github.com/anko-koki/hoppi-vpn-helper) を参照してください。macOS 向けは [`macos/`](https://github.com/anko-koki/hoppi-vpn-helper/tree/main/macos) と [Releases](https://github.com/anko-koki/hoppi-vpn-helper/releases)、Linux 向け（OCI Instance Principal、OCI Python SDK、systemd、特権ネットワーク要件、Python 3.11+ を含む）は [`linux/`](https://github.com/anko-koki/hoppi-vpn-helper/tree/main/linux) にあります。
 
