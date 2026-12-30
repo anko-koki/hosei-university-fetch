@@ -25,7 +25,6 @@ function resolveReadmePath() {
 
 const README_PATH = resolveReadmePath();
 const INSTALL_PATH = path.join(REPO_ROOT, "scripts", "install.sh");
-const VPN_HELPER_README_PATH = path.join(REPO_ROOT, "vpn-helper-linux", "README.md");
 
 const STUB_SOURCE = `#!/usr/bin/env node
 const fs = require("node:fs");
@@ -427,7 +426,7 @@ test("P5R3-F6: scripts/install.sh passes bash -n", () => {
   assert.equal(result.status, 0, `bash -n failed for scripts/install.sh: ${result.stderr}`);
 });
 
-test("P5R3-F7: README test section documents platform scope and prerequisites", () => {
+test("P5R3-F7: README test section documents platform scope and external helper tests", () => {
   const start = readmeText.indexOf("## テスト");
   const end = readmeText.indexOf("## ライセンス", start);
   assert.ok(start >= 0 && end > start, "README must contain the test section");
@@ -435,13 +434,12 @@ test("P5R3-F7: README test section documents platform scope and prerequisites", 
   assert.match(section, /npm test/);
   assert.match(section, /macOS \/ Linux 共通の Node\.js テストスイート/);
   assert.match(section, /Playwright Chromium の導入環境で実行/);
-  assert.match(section, /python3 -m unittest discover -s vpn-helper-linux\/tests -v/);
-  assert.match(section, /Linux 向け VPN ヘルパー（systemd \/ AF_UNIX）のテストスイート/);
-  assert.match(section, /Linux 上で全件実行/);
-  assert.match(section, /macOS などの非 Linux 環境では Linux 固有テストが自動スキップされます/);
+  assert.match(section, /https:\/\/github\.com\/anko-koki\/hoppi-vpn-helper/);
+  assert.doesNotMatch(section, /vpn-helper-linux/);
+  assert.doesNotMatch(section, /python3 -m unittest discover/);
 });
 
-test("P5R6-F3: README documents Python 3.11+ for vpn-helper-linux and its test suite", () => {
+test("P5R6-F3: README keeps Python 3.11+ scoped to the external Linux VPN helper", () => {
   const setupStart = readmeText.indexOf("### 1. 前提ソフトウェア");
   const setupEnd = readmeText.indexOf("### 2. インストール", setupStart);
   assert.ok(
@@ -454,30 +452,32 @@ test("P5R6-F3: README documents Python 3.11+ for vpn-helper-linux and its test s
     /Python 3\.8\+/,
     "README prerequisites must keep Python 3.8+ for the core CLI"
   );
-  assert.ok(
-    prerequisites
-      .split(/\r?\n/)
-      .some(
-        (line) =>
-          /Python 3\.11\+/.test(line) &&
-          /vpn-helper-linux/.test(line) &&
-          /テスト|tests/.test(line)
-      ),
-    "README prerequisites must state that Python 3.11+ is required for vpn-helper-linux and its tests"
+  assert.doesNotMatch(
+    prerequisites,
+    /Python 3\.11\+/,
+    "university-fetch prerequisites must not require Python 3.11+ for the external VPN helper"
   );
+  assert.doesNotMatch(prerequisites, /vpn-helper-linux/);
 
-  const testStart = readmeText.indexOf("## テスト");
-  const testEnd = readmeText.indexOf("## ライセンス", testStart);
-  assert.ok(testStart >= 0 && testEnd > testStart, "README must contain the test section");
-  const testSection = readmeText.slice(testStart, testEnd);
+  const vpnStart = readmeText.indexOf("## VPN ヘルパーと CIS Moodle 接続");
+  const vpnEnd = readmeText.indexOf("## 3層資料取得コマンド（CLI）", vpnStart);
+  assert.ok(vpnStart >= 0 && vpnEnd > vpnStart, "README must contain the VPN helper section");
+  const vpnSection = readmeText.slice(vpnStart, vpnEnd);
   assert.ok(
-    testSection
+    vpnSection
       .split(/\r?\n/)
-      .some(
-        (line) =>
-          /Python 3\.11\+/.test(line) && /vpn-helper-linux\/tests/.test(line)
-      ),
-    "README test section must state that the vpn-helper-linux test suite requires Python 3.11+"
+      .some((line) => /Python 3\.11\+/.test(line) && /linux/i.test(line)),
+    "README VPN helper section must state that the external Linux helper requires Python 3.11+"
+  );
+  assert.doesNotMatch(
+    readmeText.slice(0, vpnStart),
+    /Python 3\.11\+/,
+    "Python 3.11+ must not be documented before the VPN helper section"
+  );
+  assert.doesNotMatch(
+    readmeText.slice(vpnEnd),
+    /Python 3\.11\+/,
+    "Python 3.11+ must not be documented after the VPN helper section"
   );
 });
 
@@ -526,7 +526,7 @@ test("W2A1-F2: README documents Linux/WSL2 Chromium deps and headed login GUI re
   assert.match(readmeText, /WAYLAND_DISPLAY/);
 });
 
-test("W2A1-F3: README recommends external VPN and scopes helper/oci_vault to OCI environments", () => {
+test("W2A1-F3: README recommends external VPN and points helper docs to the independent repository", () => {
   const start = readmeText.indexOf("## VPN ヘルパーと CIS Moodle 接続");
   const end = readmeText.indexOf("## 3層資料取得コマンド（CLI）", start);
   assert.ok(start >= 0 && end > start, "README must contain the VPN helper section");
@@ -536,7 +536,19 @@ test("W2A1-F3: README recommends external VPN and scopes helper/oci_vault to OCI
     /external[^\n]{0,120}推奨|推奨[^\n]{0,120}external/,
     "README must recommend vpn.mode external for ordinary local setups"
   );
-  assert.match(section, /vpn-helper-linux/);
+  for (const url of [
+    "https://github.com/anko-koki/hoppi-vpn-helper",
+    "https://github.com/anko-koki/hoppi-vpn-helper/tree/main/macos",
+    "https://github.com/anko-koki/hoppi-vpn-helper/tree/main/linux",
+    "https://github.com/anko-koki/hoppi-vpn-helper/releases",
+  ]) {
+    assert.ok(section.includes(url), `README VPN helper section must link ${url}`);
+  }
+  assert.equal(
+    section.includes("vpn-helper-linux"),
+    false,
+    "README must not reference the removed bundled vpn-helper-linux directory"
+  );
   assert.match(section, /`oci_vault`/);
   assert.match(section, /Instance Principal/);
   assert.match(section, /OCI Python SDK/);
@@ -547,6 +559,8 @@ test("W2A1-F3: README recommends external VPN and scopes helper/oci_vault to OCI
   assert.match(section, /同梱されていません/);
   assert.match(section, /別途インストール/);
   assert.match(section, /Keychain/);
+  assert.match(section, /university-fetch:vpn/);
+  assert.match(section, /local\.hoppiidesk\.app\.vpn/);
   assert.equal(
     new RegExp(["oracle", "mcp", "service", "account"].join("[\\s_-]+"), "i").test(readmeText),
     false,
@@ -731,7 +745,7 @@ test("W2A1-F7: README documents course-sites.json schema example and shipped tem
   assert.deepEqual(template, { courses: [] });
 });
 
-test("W2A3-F1: README scopes systemd/privileged networking to vpn-helper-linux and keeps standalone oci_vault minimal", () => {
+test("W2A3-F1: README scopes systemd/privileged networking to the external Linux helper and keeps standalone oci_vault minimal", () => {
   const start = readmeText.indexOf("## VPN ヘルパーと CIS Moodle 接続");
   const end = readmeText.indexOf("## 3層資料取得コマンド（CLI）", start);
   assert.ok(start >= 0 && end > start, "README must contain the VPN helper section");
@@ -739,16 +753,17 @@ test("W2A3-F1: README scopes systemd/privileged networking to vpn-helper-linux a
   const lines = section.split(/\r?\n/);
 
   const helperBullet = lines.find(
-    (line) => line.includes("`vpn-helper-linux/`") && line.includes("systemd")
+    (line) => line.includes("`linux/`") && line.includes("systemd")
   );
-  assert.ok(helperBullet, "README must state that vpn-helper-linux requires systemd");
+  assert.ok(helperBullet, "README must state that the external Linux helper requires systemd");
   assert.match(helperBullet, /特権ネットワーク操作/);
   assert.match(helperBullet, /Instance Principal/);
   assert.match(helperBullet, /OCI Python SDK/);
+  assert.match(helperBullet, /Python 3\.11\+/);
   assert.doesNotMatch(
     helperBullet,
     /oci_vault/,
-    "README must not combine vpn-helper-linux systemd/privileged requirements with oci_vault"
+    "README must not combine external Linux helper systemd/privileged requirements with oci_vault"
   );
 
   const ociVaultBullet = lines.find(
@@ -847,38 +862,6 @@ test("W2A3-F3: diff-tasks README example uses null/absent lms_url instead of an 
     );
   }
   assert.doesNotMatch(section, /lms\.example/i);
-});
-
-test("W2A3-F4: vpn-helper README scopes VPN_HELPER_SOCKET_GROUP non-root access and keeps admin stop root-only", () => {
-  const helperReadme = fs.readFileSync(VPN_HELPER_README_PATH, "utf8");
-  const lines = helperReadme.split(/\r?\n/);
-  const groupLines = lines.filter((line) => line.includes("VPN_HELPER_SOCKET_GROUP"));
-  assert.ok(groupLines.length > 0, "vpn-helper README must document VPN_HELPER_SOCKET_GROUP");
-  assert.ok(
-    groupLines.some(
-      (line) =>
-        /非 root|root 以外/.test(line) &&
-        /status/.test(line) &&
-        /start/.test(line) &&
-        /stop_owned/.test(line)
-    ),
-    "vpn-helper README must document non-root status/start/stop_owned access via VPN_HELPER_SOCKET_GROUP"
-  );
-  assert.ok(
-    lines.some(
-      (line) =>
-        /stop/.test(line) &&
-        /root/.test(line) &&
-        /必要|要求|のみ|限る/.test(line) &&
-        /強制|管理/
-    ),
-    "vpn-helper README must document that administrative forced stop still requires root"
-  );
-  assert.doesNotMatch(
-    helperReadme,
-    /root 以外で `status`／`stop` を実行したい場合/,
-    "vpn-helper README must not claim non-root stop access via the socket group"
-  );
 });
 
 test("P5R3-F6: bash is available on the test host", () => {

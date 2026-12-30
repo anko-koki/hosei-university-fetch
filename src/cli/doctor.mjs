@@ -1427,6 +1427,7 @@ export async function runDoctor({
           },
           next_steps: [
             "Inspect and restart the VPN helper service before retrying Moodle access.",
+            "Install or update the VPN helper from https://github.com/anko-koki/hoppi-vpn-helper (macOS: macos/, Linux: linux/) if needed.",
             "Or switch to `university-fetch config set vpn.mode external`.",
           ],
         }));
@@ -1451,6 +1452,7 @@ export async function runDoctor({
           },
           next_steps: [
             "Inspect and restart the VPN helper service before retrying Moodle access.",
+            "Install or update the VPN helper from https://github.com/anko-koki/hoppi-vpn-helper (macOS: macos/, Linux: linux/) if needed.",
             ...(hasBreakerIssue ? breakerNextSteps : []),
             "Or switch to `university-fetch config set vpn.mode external`.",
           ],
@@ -1513,7 +1515,7 @@ export async function runDoctor({
             state: helperStatus?.state || "disconnected",
           },
           next_steps: [
-            "Start the VPN helper service or switch to `university-fetch config set vpn.mode external`.",
+            "Install or update the VPN helper from https://github.com/anko-koki/hoppi-vpn-helper (macOS: macos/, Linux: linux/), start the VPN helper service, or switch to `university-fetch config set vpn.mode external`.",
           ],
         }));
       }

@@ -95,7 +95,7 @@ const ALLOWED_HELPER_ERROR_MESSAGES = Object.freeze({
   SESSION_ACTIVE:
     "別のVPNセッションがすでに稼働中です。",
   HELPER_UNAVAILABLE:
-    "共有VPNヘルパーを利用できません。",
+    "共有VPNヘルパーを利用できません。VPNヘルパーの導入・更新は https://github.com/anko-koki/hoppi-vpn-helper を参照してください。",
 });
 
 const SAFE_HELPER_ERROR_CODE_RE = /^[A-Z][A-Z0-9_]{0,63}$/;
@@ -1527,7 +1527,7 @@ export function createMoodleVpnFallback(options = {}) {
       const status = await helperClient.getStatus();
       if (!status.running) {
         throw new VpnUnavailableError(
-          `CIS Moodle（${MOODLE_HOST}）に到達できず、共有VPNヘルパーも利用できません。VPNヘルパーサービスを起動・確認してください。`,
+          `CIS Moodle（${MOODLE_HOST}）に到達できず、共有VPNヘルパーも利用できません。VPNヘルパー（https://github.com/anko-koki/hoppi-vpn-helper）を導入・更新してサービスを起動・確認してください。`,
           {
             reason: "helper_unavailable",
             moodle_host: MOODLE_HOST,

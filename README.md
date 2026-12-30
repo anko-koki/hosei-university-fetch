@@ -55,7 +55,6 @@ Antigravity / Codex / Claude Desktop など特定の AI 製品に依存せず、
 - **qpdf**（PDF ページツリー検証に使用）
 - **lsof** と **ps**（`procps`。専用 Chromium ブラウザの所有権確認に使用。Linux では `sudo apt-get install -y lsof procps` で導入できる `lsof` と `procps` パッケージが必要。macOS は標準の `/usr/sbin/lsof` と `/bin/ps` を使用）
 - **Python 3.8+** の `python3`（`university-fetch` 本体の CLI / MCP サーバー用。`UNIVERSITY_FETCH_PYTHON` または `runtime.json` の `python_bin` で変更可能）
-- **Python 3.11+**（任意: Linux 向け VPN ヘルパー `vpn-helper-linux/` およびそのテストスイート用。`asyncio.timeout` と PEP 604 ユニオン型注釈を使用するため Python 3.11 以上が必要）
 - **Swift ツールチェーン**（任意: macOS の `keychain` 認証バックエンドで `auth-set` / `auth-clear` を使用する場合に必要。`/usr/bin/swift` を使用）
 - **libsecret-tools**（任意: Linux の `secret_service` 認証バックエンドで `auth-set` / `auth-clear` を使用する場合に必要。`sudo apt-get install -y libsecret-tools` で導入）
 
@@ -206,16 +205,16 @@ STUDENT_ID="your-student-id"
 | `vpn.mode` | 説明 |
 | --- | --- |
 | `external` | OS 側の VPN（大学公式 VPN クライアント等）や学内ネットワークなど、利用者が既に接続している経路をそのまま使用（VPN ヘルパーは使用しない）。学内ネットワークや OS レベルで VPN 接続している場合はこれを選択 |
-| `helper` | 別途構成する VPN ヘルパーソケット経由で必要時のみ接続（Linux 向け `vpn-helper-linux/` 同梱。macOS は別途インストールしたヘルパーが必要） |
+| `helper` | 別途構成する VPN ヘルパーソケット経由で必要時のみ接続（macOS / Linux 向けヘルパーは独立リポジトリ [anko-koki/hoppi-vpn-helper](https://github.com/anko-koki/hoppi-vpn-helper) で提供） |
 | `disabled` | **CIS Moodle へのアクセスを完全に無効化**（CIS Moodle を使わない場合専用）。`moodle` を明示指定した操作はエラーになり、`all` 指定時も Moodle は対象外。学内ネットワークや OS 側 VPN を使う場合は `disabled` ではなく `external` を選択 |
 
 - `external` は CIS Moodle への到達性を確認し、到達できない場合は接続方法を案内するエラーになります。
 - `disabled` は「VPN を使わない」設定ではなく「CIS Moodle 機能自体を使わない」設定です。学内ネットワーク利用時や OS 側 VPN 接続時に `disabled` を設定すると CIS Moodle にアクセスできなくなります。
-- **同梱の Linux 向けヘルパー（`vpn-helper-linux/`）は、OCI の Instance Principal 環境（OCI Python SDK 導入済み）向けです。** このヘルパーは systemd と特権ネットワーク操作（ルート権限でのトンネル・経路設定）を前提としており、OCI 環境を持たない通常のローカル PC での利用を想定していません。通常のローカル macOS / Linux / WSL2 では `external` を使用してください。
-- **`oci_vault` 認証バックエンド単体（`vpn-helper-linux/` を使わない構成）が必要とするのは、OCI の Instance Principal 環境と OCI Python SDK のみです。** systemd や特権ネットワーク操作は必要ありません。OCI 環境を持たない通常のローカル PC では `command` や `keychain` / `secret_service` など他の認証バックエンドを使用してください。
-- **macOS 向け VPN ヘルパーデーモンはこのリポジトリに同梱されていません。** macOS で `helper` モードを使う場合は別途インストールしたヘルパーが必要です。macOS の `helper` モードでは macOS Keychain に保存された VPN 資格情報を参照できます。
+- **Linux 向け VPN ヘルパー（独立リポジトリ [anko-koki/hoppi-vpn-helper](https://github.com/anko-koki/hoppi-vpn-helper) の [`linux/`](https://github.com/anko-koki/hoppi-vpn-helper/tree/main/linux)）は、OCI の Instance Principal 環境（OCI Python SDK 導入済み）向けです。** このヘルパーは systemd と特権ネットワーク操作（ルート権限でのトンネル・経路設定）を前提とし、**Python 3.11+** が必要であり、OCI 環境を持たない通常のローカル PC での利用を想定していません。通常のローカル macOS / Linux / WSL2 では `external` を使用してください。
+- **`oci_vault` 認証バックエンド単体（VPN ヘルパーを使わない構成）が必要とするのは、OCI の Instance Principal 環境と OCI Python SDK のみです。** systemd や特権ネットワーク操作は必要ありません。OCI 環境を持たない通常のローカル PC では `command` や `keychain` / `secret_service` など他の認証バックエンドを使用してください。
+- **macOS 向け VPN ヘルパーはこのリポジトリに同梱されていません。** macOS で `helper` モードを使う場合は、独立リポジトリ [anko-koki/hoppi-vpn-helper](https://github.com/anko-koki/hoppi-vpn-helper) の [`macos/`](https://github.com/anko-koki/hoppi-vpn-helper/tree/main/macos)（v1.2.4 以降、[Releases](https://github.com/anko-koki/hoppi-vpn-helper/releases) から入手）を別途インストールしてください。macOS の `helper` モードは macOS Keychain（`university-fetch:vpn`、存在しない場合は `local.hoppiidesk.app.vpn` にフォールバック）に保存された VPN 資格情報を参照できます。
 
-Linux 向け VPN ヘルパーの構成手順（OCI Instance Principal、OCI Python SDK、systemd、特権ネットワーク要件を含む）は [`vpn-helper-linux/README.md`](vpn-helper-linux/README.md) を参照してください。
+VPN ヘルパーのセットアップ・更新手順は、macOS・Linux ともに独立リポジトリ [anko-koki/hoppi-vpn-helper](https://github.com/anko-koki/hoppi-vpn-helper) を参照してください。macOS 向けは [`macos/`](https://github.com/anko-koki/hoppi-vpn-helper/tree/main/macos) と [Releases](https://github.com/anko-koki/hoppi-vpn-helper/releases)、Linux 向け（OCI Instance Principal、OCI Python SDK、systemd、特権ネットワーク要件、Python 3.11+ を含む）は [`linux/`](https://github.com/anko-koki/hoppi-vpn-helper/tree/main/linux) にあります。
 
 ## 3層資料取得コマンド（CLI）
 
@@ -340,11 +339,10 @@ university-fetch get-hoppii-item --item-id hoppii:bulletin:12345 --pretty
 
 ```bash
 npm test
-python3 -m unittest discover -s vpn-helper-linux/tests -v
 ```
 
 - `npm test`: macOS / Linux 共通の Node.js テストスイート（ブラウザ連携テストを含むため、Playwright Chromium の導入環境で実行）。
-- `python3 -m unittest discover -s vpn-helper-linux/tests -v`: Linux 向け VPN ヘルパー（systemd / AF_UNIX）のテストスイート。**Python 3.11+** が必要（Linux 上で全件実行。macOS などの非 Linux 環境では Linux 固有テストが自動スキップされます）。
+- VPN ヘルパーのテストスイートは独立リポジトリ [anko-koki/hoppi-vpn-helper](https://github.com/anko-koki/hoppi-vpn-helper) にあります。
 
 ## ライセンス
 

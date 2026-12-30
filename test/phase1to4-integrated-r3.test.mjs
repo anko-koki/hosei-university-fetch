@@ -566,4 +566,4 @@ test("P14R3-F5: MCP snippet preserves explicit UNIVERSITY_FETCH_COURSE_MAP at th
   );
 });
 
-// P14R3-F6 is covered in vpn-helper-linux/tests/test_helper.py.
+// P14R3-F6 is covered in hoppi-vpn-helper/linux/tests/test_helper.py.
