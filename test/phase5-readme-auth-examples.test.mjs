@@ -561,6 +561,32 @@ test("CLI-MCP parity: private README.md and AGENT_USAGE.md document 19-tool pari
   assert.match(privateReadme, /config\/oracle-free/);
 });
 
+test("W1B: README documents optional Python scope and optional Playwright Chromium (--skip-browser)", () => {
+  assert.match(
+    readmeText,
+    /Python 3\.8\+[\s\S]{0,500}fetch-items[\s\S]{0,120}get-course-updates[\s\S]{0,120}oci_vault/,
+    "README must scope Python 3.8+ to fetch-items / get-course-updates / oci_vault"
+  );
+  assert.match(readmeText, /読み取り専用[^\n]*Python[^\n]*(?:不要|なし|動作)/);
+  assert.match(readmeText, /--skip-browser/);
+  assert.match(readmeText, /npx playwright install chromium/);
+  for (const command of ["search-opac", "search-syllabus", "list-faculty-news", "search-materials", "site"]) {
+    assert.ok(
+      readmeText.includes(command),
+      `README must list auth-free command ${command} in optional Chromium scope`
+    );
+  }
+  assert.match(readmeText, /LMS[^\n]*Playwright Chromium|Playwright Chromium[^\n]*LMS/);
+  if (IS_SOURCE_REPO) {
+    const privateReadme = fs.readFileSync(path.join(REPO_ROOT, "README.md"), "utf8");
+    assert.match(privateReadme, /--skip-browser/);
+    assert.match(privateReadme, /fetch-items/);
+    assert.match(privateReadme, /get-course-updates/);
+    assert.match(privateReadme, /oci_vault/);
+    assert.match(privateReadme, /npx playwright install chromium/);
+  }
+});
+
 test("P5R3-F6: scripts/install.sh passes bash -n", () => {
   const result = spawnSync("bash", ["-n", INSTALL_PATH], { encoding: "utf8" });
   assert.equal(result.status, 0, `bash -n failed for scripts/install.sh: ${result.stderr}`);

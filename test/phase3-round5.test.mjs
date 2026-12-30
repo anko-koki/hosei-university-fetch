@@ -693,8 +693,8 @@ test("P3R5-F12: init, config set, courses add, and courses init persist relative
   assert.equal(readJson(mapPath).base_dir, path.resolve("./course-materials"));
 });
 
-// P3R5-F13 (Medium): Python 3.8+ required in doctor.mjs and install.sh
-test("P3R5-F13: doctor and install.sh reject Python 3.7 and require Python 3.8+", async (t) => {
+// P3R5-F13 (Medium): Python 3.8+ recommended with warning in doctor.mjs and install.sh
+test("P3R5-F13: doctor and install.sh warn on Python 3.7 and describe Python 3.8+ scope", async (t) => {
   const tmp = makeTempDir();
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const env = makeTestEnv(tmp);
@@ -709,8 +709,12 @@ test("P3R5-F13: doctor and install.sh reject Python 3.7 and require Python 3.8+"
     })
   );
   const pyCheck = report37.checks.find((c) => c.id === "deps.python3");
-  assert.equal(pyCheck.status, "error");
+  assert.equal(pyCheck.status, "warn");
   assert.match(pyCheck.message, /3\.8\+/);
+  assert.match(pyCheck.message, /read-only CLI/i);
+  assert.match(pyCheck.message, /fetch-items/);
+  assert.match(pyCheck.message, /get-course-updates/);
+  assert.match(pyCheck.message, /oci_vault/);
 
   const fakePy = writeFakeExec(
     path.join(tmp, "old-py"),
@@ -718,7 +722,7 @@ test("P3R5-F13: doctor and install.sh reject Python 3.7 and require Python 3.8+"
     "#!/bin/sh\necho 'UF_PY_OLD 3.7.17'\n"
   );
   const binDir = path.join(tmp, "bin");
-  const instRes = spawnSync("bash", [INSTALL_SCRIPT, "--skip-install", "--bin-dir", binDir], {
+  const instRes = spawnSync("bash", [INSTALL_SCRIPT, "--skip-install", "--skip-browser", "--bin-dir", binDir], {
     env: {
       ...makeInstallEnv(tmp, env, binDir),
       UNIVERSITY_FETCH_PYTHON: fakePy,
@@ -726,8 +730,11 @@ test("P3R5-F13: doctor and install.sh reject Python 3.7 and require Python 3.8+"
     encoding: "utf8",
     timeout: 30000,
   });
-  assert.notEqual(instRes.status, 0);
-  assert.match(instRes.stderr, /3\.8\+/);
+  assert.equal(instRes.status, 0, instRes.stderr);
+  assert.match(instRes.stdout, /\[WARN\][^\n]*Python 3\.8\+/);
+  assert.match(instRes.stdout, /read-only CLI/i);
+  assert.match(instRes.stdout, /oci_vault/);
+  assert.ok(!instRes.stdout.includes("[OK] Python"));
 });
 
 // P3R5-F14 (Low): prohibited credential key guidance is reported even alongside other runtime validation errors

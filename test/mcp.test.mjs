@@ -7,6 +7,12 @@ import {
   startStdioMcpServer,
   MCP_TOOLS,
   MCP_SERVER_INFO,
+  executeValidatedMcpTool,
+  validateMcpToolArgs,
+  parseMcpConcurrency,
+  formatToolErrorPayload,
+  isAllFailedResult,
+  stripPendingPath,
 } from "../src/mcp/server.mjs";
 import {
   SessionRequiredError,
@@ -343,6 +349,85 @@ test("startStdioMcpServer handles newline-delimited JSON-RPC framing and parse e
   assert.equal(lines[2].result.tools.length, 19);
 });
 
+test("shared MCP dispatch primitives validate arguments, enforce headed=false, and sanitize outputs", async () => {
+  assert.equal(parseMcpConcurrency(undefined), 4);
+  assert.equal(parseMcpConcurrency(6), 6);
+  for (const bad of ["4", 1.5, 0, 7, null]) {
+    assert.throws(
+      () => parseMcpConcurrency(bad),
+      (err) => err.code === "INVALID_ARGUMENT" && /concurrency/.test(err.message)
+    );
+  }
+  assert.throws(
+    () => validateMcpToolArgs("list_faculty_news", { faculty: "法学部", extra: true }),
+    (err) => err.code === "INVALID_ARGUMENT" && /Unknown faculty news parameter/.test(err.message)
+  );
+
+  const seen = [];
+  const handlers = {
+    getAuthStatus: () => ({
+      webclass: { configured: true, username: "u1", backend: "keychain" },
+      moodle: { configured: false },
+    }),
+    listCourses: async (opts) => {
+      seen.push(["list_courses", opts]);
+      return { ok: true, courses: [] };
+    },
+    listHoppiiItems: async (opts) => {
+      seen.push(["list_hoppii_items", opts]);
+      return { ok: true, access_token: "placeholder", pending_path: "/tmp/pending" };
+    },
+  };
+
+  const auth = await executeValidatedMcpTool("auth_status", {}, { handlers, enforceHeadedFalse: true });
+  assert.equal(auth.ok, true);
+  assert.equal(auth.auth.webclass.configured, true);
+  assert.equal(auth.keychain.webclass.configured, true);
+
+  const courses = await executeValidatedMcpTool("list_courses", {}, {
+    handlers,
+    contextOverrides: { headed: true, profileDir: "/prof", port: 1234 },
+    enforceHeadedFalse: true,
+  });
+  assert.equal(courses.ok, true);
+  assert.deepEqual(seen.at(-1), [
+    "list_courses",
+    { profileDir: "/prof", port: 1234, source: "all", headed: false },
+  ]);
+
+  const hoppii = await executeValidatedMcpTool("list_hoppii_items", { source: null }, {
+    handlers,
+    contextOverrides: { profileDir: "/prof" },
+  });
+  assert.equal(seen.at(-1)[1].source, null);
+  assert.equal(seen.at(-1)[1].profileDir, "/prof");
+  assert.equal(hoppii.access_token, "[REDACTED]");
+  assert.equal("pending_path" in hoppii, false);
+  assert.equal(hoppii.pending_exists, true);
+
+  assert.equal(isAllFailedResult("get_syllabus_info", {
+    ok: false,
+    courses: [{ error: { code: "SYLLABUS_UNAVAILABLE" } }],
+  }), true);
+  assert.equal(isAllFailedResult("get_syllabus_info", {
+    ok: false,
+    courses: [{ course_code: "C1011" }, { error: { code: "SYLLABUS_UNAVAILABLE" } }],
+  }), false);
+  assert.equal(isAllFailedResult("list_courses", { ok: false }), true);
+  assert.equal(isAllFailedResult("list_courses", { ok: true }), false);
+
+  const formatted = formatToolErrorPayload(
+    new SessionRequiredError("webclass", "MFA needed", { mfa_required: true })
+  );
+  assert.equal(formatted.code, "SESSION_REQUIRED");
+  assert.equal(formatted.mfa_required, true);
+  assert.deepEqual(stripPendingPath({ ok: false, pending_path: "/tmp/p", warnings: [] }), {
+    ok: false,
+    pending_exists: true,
+    warnings: [],
+  });
+});
+
 test("MCP reports total failures but keeps partially usable resolve, fetch and update results", async () => {
   for (const ok of [true, false]) {
     const report = async () => ({ ok, partial: ok, warnings: [{ code: "READ_FAILED" }] });
@@ -356,4 +441,84 @@ test("MCP reports total failures but keeps partially usable resolve, fetch and u
       assert.equal(JSON.parse(result.content[0].text).warnings[0].code, "READ_FAILED");
     }
   }
+});
+
+test("W1-F4: formatToolErrorPayload only serializes UniversityFetchError.toJSON()", async () => {
+  const foreign = Object.assign(new Error("boom"), {
+    code: "CUSTOM",
+    toJSON() {
+      return { code: "CUSTOM", message: "boom", secret_extra: "LEAK" };
+    },
+  });
+  const formatted = formatToolErrorPayload(foreign);
+  assert.deepEqual(formatted, { code: "INTERNAL_ERROR", message: "boom" });
+  assert.equal("secret_extra" in formatted, false);
+  assert.equal(JSON.stringify(formatted).includes("LEAK"), false);
+
+  const { handleMessage } = createMcpHandler({
+    handlers: {
+      getDueItems: () => {
+        throw foreign;
+      },
+    },
+  });
+  const { result } = await handleMessage({
+    jsonrpc: "2.0",
+    id: 43,
+    method: "tools/call",
+    params: { name: "get_due_items", arguments: {} },
+  });
+  assert.equal(result.isError, true);
+  const text = result.content[0].text;
+  assert.equal(text.includes("LEAK"), false);
+  assert.equal(text.includes("secret_extra"), false);
+  const payload = JSON.parse(text);
+  assert.equal(payload.error.code, "INTERNAL_ERROR");
+  assert.equal(payload.error.message, "boom");
+});
+
+test("R2-L1: formatToolErrorPayload normalizes non-string foreign error messages", async () => {
+  const foreign = { message: 42 };
+  assert.deepEqual(formatToolErrorPayload(foreign), {
+    code: "INTERNAL_ERROR",
+    message: "42",
+  });
+
+  const { handleMessage } = createMcpHandler({
+    handlers: {
+      getDueItems: () => {
+        throw foreign;
+      },
+    },
+  });
+  const response = await handleMessage({
+    jsonrpc: "2.0",
+    id: 44,
+    method: "tools/call",
+    params: { name: "get_due_items", arguments: {} },
+  });
+  assert.equal("error" in response, false);
+  assert.notEqual(response.error?.code, -32603);
+  const { result } = response;
+  assert.equal(result.isError, true);
+  const payload = JSON.parse(result.content[0].text);
+  assert.equal(payload.error.code, "INTERNAL_ERROR");
+  assert.equal(payload.error.message, "42");
+});
+
+test("W1-F5: enforceHeadedFalse clamps headed for non-core browser tools too", async () => {
+  let seen = null;
+  const result = await executeValidatedMcpTool("get_due_items", {}, {
+    contextOverrides: { headed: true },
+    enforceHeadedFalse: true,
+    handlers: {
+      getDueItems: (opts) => {
+        seen = opts;
+        return { ok: true, items: [] };
+      },
+    },
+  });
+  assert.equal(result.ok, true);
+  assert.ok(seen, "handler must be invoked");
+  assert.equal(seen.headed, false);
 });

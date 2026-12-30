@@ -5,32 +5,18 @@
  * ../index.mjs so the CLI never duplicates business logic.
  */
 import fs from "node:fs";
-import { MCP_TOOLS } from "../mcp/server.mjs";
-import { publicResult } from "../core/redact.mjs";
-import { sanitizeHoppiiValue } from "../sources/hoppii.mjs";
 import {
-  getAuthStatus,
-  resolveCredentialBackend,
-  listCourses,
-  listItems,
-  resolveItems,
-  fetchItems,
-  getDueItems,
-  sweepDueText,
-  getTimetable,
-  getSyllabusInfo,
-  searchSyllabus,
-  listFacultyNews,
-  getFacultyNewsItem,
-  searchOpac,
-  getOpacItem,
-  diffTasks,
-  searchMaterials,
-  getCourseUpdates,
-  listHoppiiItems,
-  getHoppiiItem,
-  UniversityFetchError,
-} from "../index.mjs";
+  MCP_TOOLS,
+  executeValidatedMcpTool,
+  formatToolErrorPayload,
+  isAllFailedResult,
+  stripPendingPath,
+  validateMcpToolArgs,
+} from "../mcp/server.mjs";
+import { UniversityFetchError } from "../index.mjs";
+
+export { stripPendingPath, validateMcpToolArgs };
+export const formatCliErrorPayload = formatToolErrorPayload;
 
 export const MCP_CLI_TOOL_MAP = Object.freeze({
   auth_status: "auth-status",
@@ -68,52 +54,6 @@ export const KNOWN_MCP_COMMANDS = Object.freeze(
 
 const TOOL_BY_NAME = new Map(MCP_TOOLS.map((tool) => [tool.name, tool]));
 
-const TOOL_HANDLER_NAMES = Object.freeze({
-  auth_status: "getAuthStatus",
-  list_courses: "listCourses",
-  list_items: "listItems",
-  resolve_items: "resolveItems",
-  fetch_items: "fetchItems",
-  get_due_items: "getDueItems",
-  sweep_due_text: "sweepDueText",
-  get_timetable: "getTimetable",
-  get_syllabus_info: "getSyllabusInfo",
-  search_syllabus: "searchSyllabus",
-  search_opac: "searchOpac",
-  get_opac_item: "getOpacItem",
-  list_faculty_news: "listFacultyNews",
-  get_faculty_news_item: "getFacultyNewsItem",
-  diff_tasks: "diffTasks",
-  search_materials: "searchMaterials",
-  get_course_updates: "getCourseUpdates",
-  list_hoppii_items: "listHoppiiItems",
-  get_hoppii_item: "getHoppiiItem",
-});
-
-const DEFAULT_HANDLERS = Object.freeze({
-  getAuthStatus,
-  listCourses,
-  listItems,
-  resolveItems,
-  fetchItems,
-  getDueItems,
-  sweepDueText,
-  getTimetable,
-  getSyllabusInfo,
-  searchSyllabus,
-  searchOpac,
-  getOpacItem,
-  listFacultyNews,
-  getFacultyNewsItem,
-  diffTasks,
-  searchMaterials,
-  getCourseUpdates,
-  listHoppiiItems,
-  getHoppiiItem,
-});
-
-const HOPPII_TOOLS = new Set(["list_hoppii_items", "get_hoppii_item"]);
-
 export function resolveMcpCommand(command) {
   if (typeof command !== "string" || !command) return null;
   if (Object.hasOwn(CLI_TO_MCP_TOOL_MAP, command)) {
@@ -137,40 +77,6 @@ export function resolveMcpCommand(command) {
 
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function isFacultyNewsTool(toolName) {
-  return toolName === "list_faculty_news" || toolName === "get_faculty_news_item";
-}
-
-/**
- * Validate that every key in `args` is a declared property of the MCP tool's
- * inputSchema. Mirrors the server's allowlist error messages.
- */
-export function validateMcpToolArgs(toolName, args) {
-  const tool = TOOL_BY_NAME.get(toolName);
-  if (!tool) {
-    throw new UniversityFetchError("INVALID_ARGUMENT", `Unknown MCP tool "${toolName}".`, {
-      tool: toolName,
-    });
-  }
-  if (!isPlainObject(args)) {
-    throw new UniversityFetchError("INVALID_ARGUMENT", "Tool arguments must be a JSON object.");
-  }
-  const allowed = new Set(Object.keys(tool.inputSchema?.properties ?? {}));
-  for (const key of Object.keys(args)) {
-    if (!allowed.has(key)) {
-      if (isFacultyNewsTool(toolName)) {
-        throw new UniversityFetchError("INVALID_ARGUMENT", "Unknown faculty news parameter.");
-      }
-      throw new UniversityFetchError(
-        "INVALID_ARGUMENT",
-        `Unknown parameter "${key}" for tool "${toolName}".`,
-        { tool: toolName, parameter: key }
-      );
-    }
-  }
-  return args;
 }
 
 /**
@@ -304,22 +210,6 @@ export function parseConcurrencyFlag(value, flagName = "concurrency") {
     );
   }
   return parsed;
-}
-
-/**
- * Validate already-parsed tool arguments with the same strict integer
- * semantics as the MCP server. Unlike parseConcurrencyFlag, this rejects
- * string values supplied through --args-file JSON (e.g. "4").
- */
-function validateMcpConcurrency(value) {
-  if (value === undefined) return 4;
-  if (!Number.isInteger(value) || value < 1 || value > 6) {
-    throw new UniversityFetchError(
-      "INVALID_ARGUMENT",
-      'Parameter "concurrency" must be an integer between 1 and 6.'
-    );
-  }
-  return value;
 }
 
 const CLI_FLAG_ALIASES = Object.freeze({
@@ -456,64 +346,6 @@ function presentFlagName(flags, property) {
   return names.find((name) => Object.hasOwn(flags, name) && flags[name] !== undefined) ?? null;
 }
 
-export function stripPendingPath(value) {
-  if (!value || typeof value !== "object") return value;
-  if (Array.isArray(value)) return value.map(stripPendingPath);
-  const out = {};
-  let hasPendingPath = false;
-  let pendingPathVal = null;
-  for (const [key, field] of Object.entries(value)) {
-    if (key === "pending_path") {
-      hasPendingPath = true;
-      pendingPathVal = field;
-      continue;
-    }
-    out[key] = stripPendingPath(field);
-  }
-  if (hasPendingPath && !Object.hasOwn(out, "pending_exists")) {
-    out.pending_exists = Boolean(pendingPathVal);
-  }
-  return out;
-}
-
-export function formatCliErrorPayload(err) {
-  if (
-    err instanceof UniversityFetchError ||
-    (err && typeof err.toJSON === "function" && typeof err.code === "string")
-  ) {
-    try {
-      return stripPendingPath(err.toJSON());
-    } catch {
-      // Fall through to the generic error shape.
-    }
-  }
-  return {
-    code: err?.code || "INTERNAL_ERROR",
-    message: err?.message || String(err),
-  };
-}
-
-function resolveHandler(toolName, handlers = {}) {
-  const handlerName = TOOL_HANDLER_NAMES[toolName];
-  if (handlers && Object.hasOwn(handlers, handlerName) && handlers[handlerName] !== undefined) {
-    return handlers[handlerName];
-  }
-  if (handlers && Object.hasOwn(handlers, toolName) && handlers[toolName] !== undefined) {
-    return handlers[toolName];
-  }
-  return DEFAULT_HANDLERS[handlerName];
-}
-
-function resolveBackendResolver(handlers = {}) {
-  if (
-    handlers &&
-    typeof handlers.resolveCredentialBackend === "function"
-  ) {
-    return handlers.resolveCredentialBackend;
-  }
-  return resolveCredentialBackend;
-}
-
 /**
  * Dispatch a CLI command through the same shared core functions used by the
  * MCP server. Accepts either pre-shaped `args` (e.g. from --args-file) and/or
@@ -540,9 +372,6 @@ export async function dispatchMcpParityCommand({
     throw new UniversityFetchError("UNKNOWN_COMMAND", `Unknown command: ${command}`);
   }
   const { tool } = resolved;
-  if (!isPlainObject(args)) {
-    throw new UniversityFetchError("INVALID_ARGUMENT", "Tool arguments must be a JSON object.");
-  }
   validateMcpToolArgs(tool, args);
 
   let merged = { ...args };
@@ -552,281 +381,20 @@ export async function dispatchMcpParityCommand({
   }
   validateMcpToolArgs(tool, merged);
 
-  const contextOverrides = isPlainObject(overrides) ? overrides : {};
-  const impl = resolveHandler(tool, handlers);
-  if (typeof impl !== "function") {
-    throw new UniversityFetchError("INTERNAL_ERROR", `No handler available for "${tool}".`);
-  }
-  const cacheDirArgs =
-    contextOverrides.cacheDir !== undefined ? { cacheDir: contextOverrides.cacheDir } : {};
+  const contextOverrides = { ...(isPlainObject(overrides) ? overrides : {}) };
+  if (manifestPath !== undefined) contextOverrides.manifestPath = manifestPath;
+  if (destRoot !== undefined) contextOverrides.destRoot = destRoot;
+  if (profileDir !== undefined) contextOverrides.profileDir = profileDir;
+  if (port !== undefined) contextOverrides.port = port;
+  if (headed !== undefined) contextOverrides.headed = headed;
 
-  let result;
-  switch (tool) {
-    case "auth_status": {
-      const status = await impl({ ...contextOverrides });
-      const sanitizedStatus = publicResult(status);
-      const resolveBackend = resolveBackendResolver(handlers);
-      const backend = publicResult(
-        status?.webclass?.backend ??
-          status?.moodle?.backend ??
-          resolveBackend(contextOverrides)
-      );
-      result = {
-        ok: true,
-        backend,
-        auth: sanitizedStatus,
-        keychain: sanitizedStatus,
-      };
-      break;
-    }
-    case "list_courses": {
-      result = await impl({
-        ...contextOverrides,
-        source: merged.source ?? "all",
-        profileDir,
-        port,
-        headed,
-      });
-      break;
-    }
-    case "list_items": {
-      result = await impl({
-        ...contextOverrides,
-        source: merged.source,
-        course: merged.course,
-        manifestPath,
-        profileDir,
-        port,
-        headed,
-      });
-      break;
-    }
-    case "resolve_items": {
-      if (merged.item_ids !== undefined && !Array.isArray(merged.item_ids)) {
-        throw new UniversityFetchError(
-          "INVALID_ARGUMENT",
-          'Parameter "item_ids" must be an array of strings.'
-        );
-      }
-      if (merged.all !== undefined && typeof merged.all !== "boolean") {
-        throw new UniversityFetchError(
-          "INVALID_ARGUMENT",
-          'Parameter "all" must be a boolean.'
-        );
-      }
-      const concurrency = validateMcpConcurrency(merged.concurrency);
-      result = await impl({
-        ...contextOverrides,
-        source: merged.source,
-        course: merged.course,
-        itemIds: merged.item_ids ?? [],
-        all: Boolean(merged.all),
-        concurrency,
-        manifestPath,
-        profileDir,
-        port,
-        headed,
-      });
-      break;
-    }
-    case "fetch_items": {
-      const resolvedItems = merged.resolved_items;
-      if (!skipShapeValidation) {
-        const isArrayInput = Array.isArray(resolvedItems) && resolvedItems.length > 0;
-        const isEnvelopeInput =
-          isPlainObject(resolvedItems) &&
-          Array.isArray(resolvedItems.resolved) &&
-          (resolvedItems.ok === false || resolvedItems.resolved.length > 0);
-        if (!isArrayInput && !isEnvelopeInput) {
-          throw new UniversityFetchError(
-            "INVALID_ARGUMENT",
-            'Parameter "resolved_items" must be a non-empty array of resolved item objects or a resolve_items output object.'
-          );
-        }
-      }
-      if (
-        merged.actor !== undefined &&
-        (typeof merged.actor !== "string" || !merged.actor.trim())
-      ) {
-        throw new UniversityFetchError(
-          "INVALID_ARGUMENT",
-          'Parameter "actor" must be a non-empty string.'
-        );
-      }
-      if (merged.include_bundles !== undefined && typeof merged.include_bundles !== "boolean") {
-        throw new UniversityFetchError(
-          "INVALID_ARGUMENT",
-          'Parameter "include_bundles" must be a boolean.'
-        );
-      }
-      if (merged.force !== undefined && typeof merged.force !== "boolean") {
-        throw new UniversityFetchError(
-          "INVALID_ARGUMENT",
-          'Parameter "force" must be a boolean.'
-        );
-      }
-      const concurrency = validateMcpConcurrency(merged.concurrency);
-      result = await impl({
-        ...contextOverrides,
-        resolvedItems,
-        manifestPath,
-        destRoot,
-        actor: merged.actor ? merged.actor.trim() : defaultActor,
-        includeBundles: Boolean(merged.include_bundles),
-        force: Boolean(merged.force),
-        concurrency,
-        profileDir,
-        port,
-        headed,
-      });
-      break;
-    }
-    case "get_due_items": {
-      if (merged.include_body !== undefined && typeof merged.include_body !== "boolean") {
-        throw new UniversityFetchError("INVALID_ARGUMENT", "Invalid include_body flag.");
-      }
-      result = await impl({
-        ...contextOverrides,
-        source: merged.source,
-        course: merged.course,
-        from: merged.from,
-        to: merged.to,
-        year: merged.year,
-        term: merged.term,
-        days: merged.days,
-        include_body: merged.include_body === undefined ? true : merged.include_body,
-        manifestPath,
-        profileDir,
-        port,
-        headed,
-      });
-      break;
-    }
-    case "sweep_due_text": {
-      result = await impl({
-        ...contextOverrides,
-        source: merged.source,
-        course: merged.course,
-        from: merged.from,
-        to: merged.to,
-        year: merged.year,
-        term: merged.term,
-        days: merged.days,
-        manifestPath,
-        profileDir,
-        port,
-        headed,
-      });
-      break;
-    }
-    case "get_timetable": {
-      result = await impl({
-        ...contextOverrides,
-        date: merged.date,
-        profileDir,
-        port,
-        headed,
-      });
-      break;
-    }
-    case "get_syllabus_info": {
-      result = await impl({
-        ...contextOverrides,
-        ...merged,
-        profileDir,
-        port,
-        headed,
-      });
-      break;
-    }
-    case "search_syllabus": {
-      result = await impl({ ...merged, ...cacheDirArgs });
-      break;
-    }
-    case "search_opac": {
-      result = await impl({ ...merged, ...cacheDirArgs });
-      break;
-    }
-    case "get_opac_item": {
-      result = await impl({ ...merged, ...cacheDirArgs });
-      break;
-    }
-    case "list_faculty_news": {
-      result = await impl({ ...merged, ...cacheDirArgs });
-      break;
-    }
-    case "get_faculty_news_item": {
-      result = await impl({ ...merged, ...cacheDirArgs });
-      break;
-    }
-    case "diff_tasks": {
-      result = await impl({
-        ...contextOverrides,
-        ...merged,
-        manifestPath,
-        profileDir,
-        port,
-        headed,
-      });
-      break;
-    }
-    case "search_materials": {
-      result = await impl(
-        { ...merged },
-        { manifestPath, courseMapPath: contextOverrides.courseMapPath }
-      );
-      break;
-    }
-    case "get_course_updates": {
-      result = await impl({
-        ...contextOverrides,
-        source: merged.source,
-        course: merged.course,
-        manifestPath,
-        profileDir,
-        port,
-        headed,
-      });
-      break;
-    }
-    case "list_hoppii_items": {
-      result = await impl({
-        ...contextOverrides,
-        source: merged.source === undefined ? "all" : merged.source,
-        message_folder: merged.message_folder,
-        message_range: merged.message_range,
-        bulletin_scope: merged.bulletin_scope,
-        year: merged.year,
-        max_pages: merged.max_pages,
-        refresh: merged.refresh === undefined ? false : merged.refresh,
-        profileDir,
-        port,
-        headed,
-      });
-      break;
-    }
-    case "get_hoppii_item": {
-      result = await impl({
-        ...contextOverrides,
-        item_id: merged.item_id,
-        source: merged.source,
-        message_folder: merged.message_folder,
-        message_range: merged.message_range,
-        bulletin_scope: merged.bulletin_scope,
-        max_pages: merged.max_pages,
-        refresh: merged.refresh === undefined ? false : merged.refresh,
-        profileDir,
-        port,
-        headed,
-      });
-      break;
-    }
-    default:
-      throw new UniversityFetchError("INTERNAL_ERROR", `Unhandled MCP tool "${tool}".`);
-  }
-
-  const safeResult = HOPPII_TOOLS.has(tool) ? sanitizeHoppiiValue(result) : result;
-  return stripPendingPath(safeResult);
+  return executeValidatedMcpTool(tool, merged, {
+    handlers,
+    contextOverrides,
+    defaultActor,
+    enforceHeadedFalse: false,
+    skipShapeValidation,
+  });
 }
 
 /**
@@ -837,13 +405,7 @@ export function computeMcpCliExitCode(commandOrTool, result) {
   const resolved = resolveMcpCommand(commandOrTool);
   const tool = resolved ? resolved.tool : commandOrTool;
   if (tool === "get_syllabus_info") {
-    if (
-      Array.isArray(result?.courses) &&
-      result.courses.length > 0 &&
-      result.courses.every((course) => course?.error)
-    ) {
-      return 1;
-    }
+    if (isAllFailedResult(tool, result)) return 1;
     if (result?.ok === false || result?.partial) return 2;
     return 0;
   }

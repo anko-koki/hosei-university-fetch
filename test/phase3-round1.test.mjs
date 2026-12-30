@@ -242,8 +242,8 @@ test("P3R1-F2: config show strips unrecognized secrets and masks malformed comma
   assert.equal(parsed.effective.auth.circuit_breaker.client_token, undefined);
 });
 
-// P3R1-F3 (High): Python probes reject invalid interpreters and never leak stderr
-test("P3R1-F3: doctor and install.sh validate Python 3 strictly without leaking stderr", async (t) => {
+// P3R1-F3 (High): Python probes warn on invalid interpreters without leaking stderr
+test("P3R1-F3: doctor and install.sh warn on invalid Python interpreters without leaking stderr", async (t) => {
   const tmp = makeTempDir();
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const env = makeTestEnv(tmp);
@@ -259,29 +259,43 @@ test("P3R1-F3: doctor and install.sh validate Python 3 strictly without leaking 
       spawn: (cmd) => (cmd === "qpdf" ? { status: 0, stdout: "qpdf 11\n", stderr: "" } : badResult),
     });
     const pyCheck = report.checks.find((c) => c.id === "deps.python3");
-    assert.equal(pyCheck.status, "error");
+    assert.equal(pyCheck.status, "warn");
+    assert.match(pyCheck.message, /3\.8\+/);
+    assert.match(pyCheck.message, /read-only CLI/i);
+    assert.match(pyCheck.message, /fetch-items/);
+    assert.match(pyCheck.message, /get-course-updates/);
+    assert.match(pyCheck.message, /oci_vault/);
     const text = JSON.stringify(report);
     assert.ok(!text.includes("STDERR_CANARY"), "doctor leaked raw stderr");
   }
 
-  // install.sh rejects fake Python that prints stderr and exits 1 or prints nothing
+  // install.sh warns (and continues) when fake Python prints stderr and exits 1 or prints nothing
   const fakeBin = path.join(tmp, "fake-bin");
   const badPy = writeFakeExec(fakeBin, "bad-py", "#!/bin/sh\necho INSTALL_STDERR_CANARY >&2\nexit 1\n");
-  const resBad = spawnSync("bash", [INSTALL_SCRIPT, "--skip-install", "--bin-dir", path.join(tmp, "out-bin")], {
+  const resBad = spawnSync("bash", [INSTALL_SCRIPT, "--skip-install", "--skip-browser", "--bin-dir", path.join(tmp, "out-bin")], {
     env: { ...env, UNIVERSITY_FETCH_PYTHON: badPy },
     encoding: "utf8",
     timeout: 15000,
   });
-  assert.notEqual(resBad.status, 0);
+  assert.equal(resBad.status, 0, resBad.stderr);
+  assert.match(resBad.stdout, /\[WARN\][^\n]*Python[^\n]*3\.8\+/);
+  assert.match(resBad.stdout, /read-only CLI/i);
+  assert.match(resBad.stdout, /fetch-items/);
+  assert.match(resBad.stdout, /get-course-updates/);
+  assert.match(resBad.stdout, /oci_vault/);
+  assert.match(resBad.stdout, /UNIVERSITY_FETCH_PYTHON/);
+  assert.ok(!resBad.stdout.includes("[OK] Python"));
   assert.ok(!resBad.stdout.includes("INSTALL_STDERR_CANARY") && !resBad.stderr.includes("INSTALL_STDERR_CANARY"));
 
   const fakeTrue = writeFakeExec(fakeBin, "fake-true", "#!/bin/sh\nexit 0\n");
-  const resTrue = spawnSync("bash", [INSTALL_SCRIPT, "--skip-install", "--bin-dir", path.join(tmp, "out-bin")], {
+  const resTrue = spawnSync("bash", [INSTALL_SCRIPT, "--skip-install", "--skip-browser", "--bin-dir", path.join(tmp, "out-bin")], {
     env: { ...env, UNIVERSITY_FETCH_PYTHON: fakeTrue },
     encoding: "utf8",
     timeout: 15000,
   });
-  assert.notEqual(resTrue.status, 0);
+  assert.equal(resTrue.status, 0, resTrue.stderr);
+  assert.match(resTrue.stdout, /\[WARN\][^\n]*Python[^\n]*3\.8\+/);
+  assert.ok(!resTrue.stdout.includes("[OK] Python"));
 });
 
 // P3R1-F4 (High): Keychain subprocess uses /usr/bin/security on darwin, minimal env, timeout, and distinguishes unavailable

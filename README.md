@@ -54,7 +54,8 @@ Antigravity / Codex / Claude Desktop など特定の AI 製品に依存せず、
 - **Node.js >= 22.1**（`22.1.0` 以上。`URL.parse` を使用するため Node.js 22.1.0 以上が必要）
 - **qpdf**（PDF ページツリー検証に使用）
 - **lsof** と **ps**（`procps`。専用 Chromium ブラウザの所有権確認に使用。Linux では `sudo apt-get install -y lsof procps` で導入できる `lsof` と `procps` パッケージが必要。macOS は標準の `/usr/sbin/lsof` と `/bin/ps` を使用）
-- **Python 3.8+** の `python3`（`university-fetch` 本体の CLI / MCP サーバー用。`UNIVERSITY_FETCH_PYTHON` または `runtime.json` の `python_bin` で変更可能）
+- **Python 3.8+** の `python3`（読み取り専用の CLI コマンドは Python なしでも動作します。`fetch-items`・`get-course-updates`・`oci_vault` を使う場合に必要。`UNIVERSITY_FETCH_PYTHON` または `runtime.json` の `python_bin` で変更可能）
+- **Playwright Chromium**（`./scripts/install.sh` で既定インストール。`search-opac`・`search-syllabus`・`list-faculty-news`・`search-materials`・`site` など認証不要の CLI コマンドのみ使う場合は不要で、`./scripts/install.sh --skip-browser` でインストールを省略可能。後から `npx playwright install chromium` で追加可能。LMS ブラウザ操作（`login`・WebClass・Moodle・Hoppii）には Playwright Chromium が必要です）
 - **libsecret-tools**（任意: Linux の `secret_service` 認証バックエンドで `auth-set` / `auth-clear` を使用する場合に必要。`sudo apt-get install -y libsecret-tools` で導入）
 - macOS の `keychain` 認証バックエンドは標準の `/usr/bin/security` のみを使用するため、Swift ツールチェーンや Xcode Command Line Tools は不要です。
 
@@ -80,9 +81,12 @@ sudo npx playwright install-deps chromium
 npm run setup
 # または
 ./scripts/install.sh
+
+# 認証不要の CLI コマンドのみ使う場合（Playwright Chromium の導入を省略）
+./scripts/install.sh --skip-browser
 ```
 
-セットアップスクリプトは Node.js >= 22.1 / qpdf / Python 3.8+ / Playwright Chromium を確認し（`lsof` と `ps` が見つからない場合は警告と導入コマンドを表示）、グローバルランチャー `university-fetch` を配置します（macOS では書き込み可能かつ PATH に含まれる `/opt/homebrew/bin` や `/usr/local/bin`、それ以外および Linux では `~/.local/bin` に配置。`--bin-dir <dir>` または `UNIVERSITY_FETCH_BIN_DIR` で変更可能）。再実行しても既存の設定・台帳・ブラウザプロファイル・資格情報は破壊されません。
+セットアップスクリプトは Node.js >= 22.1 / qpdf を確認し、Python 3.8+ が見つからない場合は警告のみを表示して続行します（読み取り専用の CLI コマンドは Python なしでも動作しますが、`fetch-items`・`get-course-updates`・`oci_vault` には Python 3.8+ が必要です）。Playwright Chromium は既定でインストール・確認されますが、`--skip-browser` を指定すると省略できます（`lsof` と `ps` が見つからない場合は警告と導入コマンドを表示）。グローバルランチャー `university-fetch` を配置します（macOS では書き込み可能かつ PATH に含まれる `/opt/homebrew/bin` や `/usr/local/bin`、それ以外および Linux では `~/.local/bin` に配置。`--bin-dir <dir>` または `UNIVERSITY_FETCH_BIN_DIR` で変更可能）。再実行しても既存の設定・台帳・ブラウザプロファイル・資格情報は破壊されません。
 
 ### 3. 初期設定・環境診断・初回ログイン
 

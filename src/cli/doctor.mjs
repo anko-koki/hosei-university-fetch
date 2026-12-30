@@ -241,11 +241,13 @@ export async function runDoctor({
     checks.push(makeCheck({
       id: "deps.chromium",
       category: "dependencies",
-      status: "error",
-      message: "Playwright Chromium executable was not found or is not executable.",
+      status: "warn",
+      message:
+        "Playwright Chromium executable was not found or is not executable. Auth-free commands (search-opac, search-syllabus, list-faculty-news, search-materials, site) work without Chromium; authenticated LMS browser operations (login, WebClass, Moodle, Hoppii) require Playwright Chromium.",
       details: { path: resolvedChromiumPath || null },
       next_steps: [
-        "Run `npx playwright install chromium` in the university-fetch project directory.",
+        "Run `npx playwright install chromium` in the university-fetch project directory (or re-run `./scripts/install.sh` without `--skip-browser`).",
+        "If you only use auth-free commands, you can skip Chromium with `./scripts/install.sh --skip-browser`.",
       ],
     }));
   }
@@ -420,24 +422,24 @@ export async function runDoctor({
       checks.push(makeCheck({
         id: "deps.python3",
         category: "dependencies",
-        status: "error",
-        message: `Python 3.8+ is required (found Python ${pyMatch[1]} at "${pythonBin}").`,
+        status: "warn",
+        message: `Python 3.8+ is required for fetch-items, get-course-updates, and oci_vault (found Python ${pyMatch[1]} at "${pythonBin}"). Read-only CLI commands work without Python.`,
         details: { binary: pythonBin, version: pyMatch[1] },
         next_steps: [
           `Install Python 3.8+: ${pythonInstallHint(platform)}`,
-          "Or configure a Python 3.8+ binary with `university-fetch config set python_bin <path>`.",
+          "Or configure a Python 3.8+ binary with `university-fetch config set python_bin <path>` (or UNIVERSITY_FETCH_PYTHON).",
         ],
       }));
     } else {
       checks.push(makeCheck({
         id: "deps.python3",
         category: "dependencies",
-        status: "error",
-        message: `Python binary "${pythonBin}" is missing, not Python 3.8+, or failed to execute.`,
+        status: "warn",
+        message: `Python 3.8+ was not found or failed verification at "${pythonBin}". Read-only CLI commands work without Python; fetch-items, get-course-updates, and oci_vault require Python 3.8+.`,
         details: { binary: pythonBin },
         next_steps: [
           `Install Python 3.8+: ${pythonInstallHint(platform)}`,
-          "Or configure a custom binary with `university-fetch config set python_bin <path>`.",
+          "Or configure a custom Python 3.8+ binary with `university-fetch config set python_bin <path>` (or UNIVERSITY_FETCH_PYTHON).",
         ],
       }));
     }

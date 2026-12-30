@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Idempotent cross-platform setup script for university-fetch (macOS / Linux):
-# 1. Verify runtime dependencies (Node.js >= 22.1, npm, qpdf, Python 3.8+, npm packages, Chromium)
+# 1. Verify runtime dependencies (Node.js >= 22.1, npm, qpdf, Python 3.8+ warning, npm packages, Chromium unless --skip-browser)
 # 2. Place global `university-fetch` and `university-fetch-mcp` launcher symlinks into a PATH directory
 # 3. Verify ~/.config/university-fetch config, ledger, and browser profile paths (without overwriting)
 # 4. Check backend-aware auth status via `university-fetch auth-status` (never stores plaintext passwords)
@@ -16,6 +16,7 @@ BIN_DIR="${UNIVERSITY_FETCH_BIN_DIR:-}"
 PYTHON_BIN="python3"
 OS_NAME="$(uname -s 2>/dev/null || echo "unknown")"
 SKIP_INSTALL=0
+SKIP_BROWSER=0
 
 usage() {
   cat <<'EOF'
@@ -26,6 +27,11 @@ Options:
                     (macOS default: /opt/homebrew/bin or /usr/local/bin if writable and in PATH, else ~/.local/bin;
                      Linux default: ~/.local/bin)
   --skip-install    Skip `npm install` / `playwright install` (check only)
+  --skip-browser    Skip Playwright Chromium installation/verification
+                    (auth-free commands such as search-opac, search-syllabus,
+                    list-faculty-news, search-materials, and site work without
+                    Chromium; run `npx playwright install chromium` later for
+                    LMS browser commands such as login, WebClass, Moodle, Hoppii)
   -h, --help        Show this help
 EOF
 }
@@ -70,6 +76,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --skip-install)
       SKIP_INSTALL=1
+      shift
+      ;;
+    --skip-browser)
+      SKIP_BROWSER=1
       shift
       ;;
     -h|--help)
@@ -172,19 +182,15 @@ QPDF_VERSION="${BASH_REMATCH[2]}"
 log_ok "qpdf ${QPDF_VERSION} ($(sanitize_display "$(command -v qpdf)"))"
 
 if ! command -v "${PYTHON_BIN}" >/dev/null 2>&1; then
-  log_err "Python 3.8+ is required ($(sanitize_display "${PYTHON_BIN}") not found; $(python_hint), or set UNIVERSITY_FETCH_PYTHON)."
-  exit 1
+  log_warn "Python 3.8+ was not found ($(sanitize_display "${PYTHON_BIN}") not found). Read-only CLI commands work without Python, but fetch-items, get-course-updates, and oci_vault require Python 3.8+ (install with: $(python_hint), or set UNIVERSITY_FETCH_PYTHON)."
+elif ! PY_CHECK="$("${PYTHON_BIN}" -c "import sys; ok = sys.version_info[0] == 3 and sys.version_info[1] >= 8; print(f'UF_PY_OK {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}' if ok else f'UF_PY_OLD {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')" 2>/dev/null)"; then
+  log_warn "Python 3.8+ failed version verification at $(sanitize_display "${PYTHON_BIN}"). Read-only CLI commands work without Python, but fetch-items, get-course-updates, and oci_vault require Python 3.8+ (install with: $(python_hint), or set UNIVERSITY_FETCH_PYTHON)."
+elif [[ ! "${PY_CHECK}" =~ ^UF_PY_OK\ 3\.([89]|[1-9][0-9]+)\.[0-9]+$ ]]; then
+  log_warn "Python 3.8+ is required for fetch-items, get-course-updates, and oci_vault (version verification failed at $(sanitize_display "${PYTHON_BIN}")). Read-only CLI commands work without Python (install with: $(python_hint), or set UNIVERSITY_FETCH_PYTHON)."
+else
+  PYTHON_VERSION="Python ${PY_CHECK#UF_PY_OK }"
+  log_ok "${PYTHON_VERSION} ($(sanitize_display "$(command -v "${PYTHON_BIN}")"))"
 fi
-if ! PY_CHECK="$("${PYTHON_BIN}" -c "import sys; ok = sys.version_info[0] == 3 and sys.version_info[1] >= 8; print(f'UF_PY_OK {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}' if ok else f'UF_PY_OLD {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')" 2>/dev/null)"; then
-  log_err "Python 3.8+ is required ($(sanitize_display "${PYTHON_BIN}") failed verification; $(python_hint), or set UNIVERSITY_FETCH_PYTHON)."
-  exit 1
-fi
-if [[ ! "${PY_CHECK}" =~ ^UF_PY_OK\ 3\.([89]|[1-9][0-9]+)\.[0-9]+$ ]]; then
-  log_err "Python 3.8+ is required (version verification failed at $(sanitize_display "${PYTHON_BIN}"); $(python_hint), or set UNIVERSITY_FETCH_PYTHON)."
-  exit 1
-fi
-PYTHON_VERSION="Python ${PY_CHECK#UF_PY_OK }"
-log_ok "${PYTHON_VERSION} ($(sanitize_display "$(command -v "${PYTHON_BIN}")"))"
 
 if ! command -v npm >/dev/null 2>&1; then
   log_err "npm is not installed or not in PATH."
@@ -228,43 +234,60 @@ if [[ ! -f "${MCP_ENTRY}" ]]; then
   exit 1
 fi
 
-if [[ ! -d "${PROJECT_ROOT}/node_modules/playwright" || ! -d "${PROJECT_ROOT}/node_modules/cheerio" ]]; then
-  if [[ "${SKIP_INSTALL}" -eq 1 ]]; then
-    log_err "Required npm packages are missing in $(sanitize_display "${PROJECT_ROOT}/node_modules") (--skip-install specified)."
-    exit 1
+if [[ "${SKIP_BROWSER}" -eq 1 ]]; then
+  if [[ ! -d "${PROJECT_ROOT}/node_modules/cheerio" ]]; then
+    if [[ "${SKIP_INSTALL}" -eq 1 ]]; then
+      log_err "Required browser-free npm package 'cheerio' is missing in $(sanitize_display "${PROJECT_ROOT}/node_modules") (--skip-install specified)."
+      exit 1
+    fi
+    log_info "Installing npm dependencies..."
+    (cd "${PROJECT_ROOT}" && npm install)
   fi
-  log_info "Installing npm dependencies..."
-  (cd "${PROJECT_ROOT}" && npm install)
-fi
-log_ok "Required npm packages installed"
-
-CHROMIUM_EXEC="$(
-  cd "${PROJECT_ROOT}" && node -e '
-    import("playwright").then(({ chromium }) => {
-      process.stdout.write(chromium.executablePath() || "");
-    }).catch(() => process.exit(1));
-  ' 2>/dev/null || true
-)"
-
-if [[ -z "${CHROMIUM_EXEC}" || ! -x "${CHROMIUM_EXEC}" ]]; then
-  if [[ "${SKIP_INSTALL}" -eq 1 ]]; then
-    log_err "Playwright Chromium binary not found (--skip-install specified)."
-    exit 1
+  log_ok "Required browser-free npm package installed (cheerio)"
+  log_warn "Playwright Chromium installation skipped (--skip-browser). Auth-free commands (search-opac, search-syllabus, list-faculty-news, search-materials, site) work without Chromium; LMS browser commands (login, WebClass, Moodle, Hoppii) require running 'npx playwright install chromium' (or re-running ./scripts/install.sh without --skip-browser)."
+else
+  if [[ ! -d "${PROJECT_ROOT}/node_modules/playwright" || ! -d "${PROJECT_ROOT}/node_modules/cheerio" ]]; then
+    if [[ "${SKIP_INSTALL}" -eq 1 ]]; then
+      log_err "Required npm packages are missing in $(sanitize_display "${PROJECT_ROOT}/node_modules") (--skip-install specified)."
+      exit 1
+    fi
+    log_info "Installing npm dependencies..."
+    (cd "${PROJECT_ROOT}" && npm install)
   fi
-  log_info "Installing Playwright Chromium browser..."
-  (cd "${PROJECT_ROOT}" && npx playwright install chromium)
+  log_ok "Required npm packages installed"
+
   CHROMIUM_EXEC="$(
     cd "${PROJECT_ROOT}" && node -e '
       import("playwright").then(({ chromium }) => {
         process.stdout.write(chromium.executablePath() || "");
-      });
-    '
+      }).catch(() => process.exit(1));
+    ' 2>/dev/null || true
   )"
-fi
-log_ok "Playwright Chromium ready ($(sanitize_display "${CHROMIUM_EXEC}"))"
 
-if [[ "${OS_NAME}" == "Linux" ]]; then
-  log_info "Linux/WSL2 note: on minimal systems, install Chromium OS library dependencies with 'npx playwright install-deps chromium' (prefix with sudo if needed), and ensure a GUI/WSLg display is available for headed 'university-fetch login'."
+  if [[ -z "${CHROMIUM_EXEC}" || ! -f "${CHROMIUM_EXEC}" || ! -x "${CHROMIUM_EXEC}" ]]; then
+    if [[ "${SKIP_INSTALL}" -eq 1 ]]; then
+      log_err "Playwright Chromium binary not found (--skip-install specified; run: npx playwright install chromium, or re-run ./scripts/install.sh without --skip-install)."
+      exit 1
+    fi
+    log_info "Installing Playwright Chromium browser..."
+    (cd "${PROJECT_ROOT}" && npx playwright install chromium)
+    CHROMIUM_EXEC="$(
+      cd "${PROJECT_ROOT}" && node -e '
+        import("playwright").then(({ chromium }) => {
+          process.stdout.write(chromium.executablePath() || "");
+        }).catch(() => process.exit(1));
+      ' 2>/dev/null || true
+    )"
+    if [[ -z "${CHROMIUM_EXEC}" || ! -f "${CHROMIUM_EXEC}" || ! -x "${CHROMIUM_EXEC}" ]]; then
+      log_err "Playwright Chromium installation did not produce an executable browser binary (run: npx playwright install chromium, or re-run ./scripts/install.sh without --skip-browser)."
+      exit 1
+    fi
+  fi
+  log_ok "Playwright Chromium ready ($(sanitize_display "${CHROMIUM_EXEC}"))"
+
+  if [[ "${OS_NAME}" == "Linux" ]]; then
+    log_info "Linux/WSL2 note: on minimal systems, install Chromium OS library dependencies with 'npx playwright install-deps chromium' (prefix with sudo if needed), and ensure a GUI/WSLg display is available for headed 'university-fetch login'."
+  fi
 fi
 
 # ---------------------------------------------------------------------------

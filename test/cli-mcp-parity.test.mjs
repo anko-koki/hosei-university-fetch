@@ -1068,6 +1068,44 @@ test("dispatch parity: list_faculty_news, get_faculty_news_item, list_hoppii_ite
   );
 });
 
+test("MCP and CLI share unified argument validation and identical error payloads", async () => {
+  const cases = [
+    { tool: "resolve_items", args: { source: "webclass", course: "C1011", item_ids: "not-an-array" }, pattern: /item_ids/ },
+    { tool: "resolve_items", args: { source: "webclass", course: "C1011", concurrency: "4" }, pattern: /concurrency/ },
+    { tool: "fetch_items", args: { resolved_items: [] }, pattern: /resolved_items/ },
+    { tool: "fetch_items", args: { resolved_items: [{ item_id: "wc:C1011:abc123" }], force: "yes" }, pattern: /force/ },
+    { tool: "list_hoppii_items", args: { source: null }, pattern: /source/ },
+    { tool: "get_syllabus_info", args: { course: "C1011", bogus: true }, pattern: /Unknown parameter/ },
+    { tool: "auth_status", args: { bogus: true }, pattern: /Unknown parameter/ },
+    { tool: "list_faculty_news", args: { faculty: "法学部", bogus: true }, pattern: /Unknown faculty news parameter/ },
+  ];
+  for (const { tool, args, pattern } of cases) {
+    const { handleMessage } = createMcpHandler();
+    const response = await handleMessage({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: tool, arguments: args },
+    });
+    assert.equal(response.result.isError, true, `${tool}: expected MCP isError`);
+    const mcpPayload = JSON.parse(response.result.content[0].text);
+    assert.equal(mcpPayload.ok, false, tool);
+    assert.equal(mcpPayload.error.code, "INVALID_ARGUMENT", `${tool}: ${JSON.stringify(mcpPayload)}`);
+    assert.match(mcpPayload.error.message, pattern, tool);
+
+    let thrown;
+    try {
+      await dispatchMcpParityCommand({ command: tool, args });
+    } catch (err) {
+      thrown = err;
+    }
+    assert.ok(thrown, `${tool}: expected CLI error`);
+    const cliError = formatCliErrorPayload(thrown);
+    assert.equal(cliError.code, mcpPayload.error.code, tool);
+    assert.deepEqual(cliError, mcpPayload.error, `${tool}: CLI and MCP error payloads must match`);
+  }
+});
+
 test("get_syllabus_info exit code parity: 1 for total failure, 2 for partial retained data, 0 for success", async () => {
   for (const [payload, expected] of [
     [{ ok: false, courses: [{ error: { code: "SYLLABUS_UNAVAILABLE" } }] }, 1],

@@ -834,20 +834,26 @@ test("P3R2-F13: keychain classifies SecKeychainSearchCopyNext interaction failur
   assert.equal(notFound.webclass.configured, false);
 });
 
-// P3R2-F14 (Medium): Installer rejects failing Python even if it prints UF_PY_OK 3.x
-test("P3R2-F14: install.sh rejects non-zero Python exit even when stdout matches UF_PY_OK", (t) => {
+// P3R2-F14 (Medium): Installer warns on failing Python even if it prints UF_PY_OK 3.x
+test("P3R2-F14: install.sh warns (and continues) on non-zero Python exit even when stdout matches UF_PY_OK", (t) => {
   const tmp = makeTempDir();
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const env = makeTestEnv(tmp);
   const fakeBin = path.join(tmp, "bin");
   const badPy = writeFakeExec(fakeBin, "fake-py", "#!/bin/sh\necho 'UF_PY_OK 3.12.1'\nexit 1\n");
 
-  const res = spawnSync("bash", [INSTALL_SCRIPT, "--skip-install", "--bin-dir", path.join(tmp, "out")], {
+  const res = spawnSync("bash", [INSTALL_SCRIPT, "--skip-install", "--skip-browser", "--bin-dir", path.join(tmp, "out")], {
     env: { ...env, UNIVERSITY_FETCH_PYTHON: badPy },
     encoding: "utf8",
     timeout: 15000,
   });
-  assert.notEqual(res.status, 0);
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stdout, /\[WARN\][^\n]*Python 3\.8\+ failed version verification/);
+  assert.match(res.stdout, /read-only CLI/i);
+  assert.match(res.stdout, /fetch-items/);
+  assert.match(res.stdout, /get-course-updates/);
+  assert.match(res.stdout, /oci_vault/);
+  assert.ok(!res.stdout.includes("[OK] Python"));
 });
 
 // P3R2-F15 (Medium): Structurally corrupt pending journals throw LEDGER_READ_ERROR and doctor reports error

@@ -391,15 +391,17 @@ test("P14R1-F11: install.sh sanitizes unknown options, Python probe output, and 
   const binDir1 = path.join(root, "bin-1");
   const pyResult = spawnSync(
     "bash",
-    [INSTALL_SCRIPT, "--skip-install", "--bin-dir", binDir1],
+    [INSTALL_SCRIPT, "--skip-install", "--skip-browser", "--bin-dir", binDir1],
     {
       env: { ...baseEnv, UNIVERSITY_FETCH_PYTHON: fakePy },
       encoding: "utf8",
       timeout: 30000,
     }
   );
-  assert.notEqual(pyResult.status, 0);
-  assert.match(pyResult.stderr, /Python 3\.8\+/);
+  assert.equal(pyResult.status, 0, pyResult.stderr);
+  assert.match(pyResult.stdout, /^\[WARN\] Python 3\.8\+/m);
+  assert.ok(!pyResult.stdout.includes("[OK] Python"));
+  assert.equal(pyResult.stderr.trim(), "", "Python warning must not be duplicated on stderr");
   assert.ok(!pyResult.stdout.includes("CANARY_PY_PROBE_SECRET"));
   assert.ok(!pyResult.stderr.includes("CANARY_PY_PROBE_SECRET"));
 
@@ -410,15 +412,17 @@ test("P14R1-F11: install.sh sanitizes unknown options, Python probe output, and 
   const binDir2 = path.join(root, "bin-2");
   const queryResult = spawnSync(
     "bash",
-    [INSTALL_SCRIPT, "--skip-install", "--bin-dir", binDir2],
+    [INSTALL_SCRIPT, "--skip-install", "--skip-browser", "--bin-dir", binDir2],
     {
       env: { ...baseEnv, UNIVERSITY_FETCH_PYTHON: queryPython },
       encoding: "utf8",
       timeout: 30000,
     }
   );
-  assert.notEqual(queryResult.status, 0);
-  assert.match(queryResult.stderr, /Python 3\.8\+/);
+  assert.equal(queryResult.status, 0, queryResult.stderr);
+  assert.match(queryResult.stdout, /^\[WARN\] Python 3\.8\+/m);
+  assert.ok(!queryResult.stdout.includes("[OK] Python"));
+  assert.equal(queryResult.stderr.trim(), "", "Python warning must not be duplicated on stderr");
   for (const canary of [
     "CANARY_QUERY_TOKEN_SECRET",
     "CANARY_QUERY_PASSWORD_SECRET",

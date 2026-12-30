@@ -687,7 +687,11 @@ test(
       markers.map((name) => [name, readMarker(profileDir, name)])
     );
 
-    t.mock.method(chromium, "executablePath", () => path.join(root, "missing-chromium"));
+    const executablePathMock = t.mock.method(
+      chromium,
+      "executablePath",
+      () => path.join(root, "missing-chromium")
+    );
     await assert.rejects(
       () =>
         DedicatedBrowser.launch({
@@ -697,7 +701,10 @@ test(
           runtimeConfig: {},
           ...TEST_BROWSER_OPTIONS,
         }),
-      (err) => err.code === "BROWSER_LAUNCH_ERROR" && err.details?.reason === "binary_not_found"
+      (err) =>
+        err.code === "BROWSER_CONNECTION_ERROR" &&
+        err.details?.reason === "chromium_not_installed" &&
+        /npx playwright install chromium/.test(String(err.details?.remediation || ""))
     );
 
     assert.equal(await cdpAlive(portA), true);
@@ -705,6 +712,10 @@ test(
     for (const name of markers) {
       assert.equal(readMarker(profileDir, name), before[name], `${name} must be preserved`);
     }
+
+    // stopDedicatedBrowser verifies the recorded process executable positively;
+    // restore the real Playwright executable path before calling browser-stop.
+    executablePathMock.mock.restore();
 
     const stopped = await stopDedicatedBrowser({
       profileDir,

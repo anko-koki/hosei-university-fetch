@@ -280,23 +280,6 @@ const crossReadTools = [
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   },
 ];
-const crossReadHandlers = {
-  get_due_items: ["getDueItems", getDueItems],
-  sweep_due_text: ["sweepDueText", sweepDueText],
-  get_timetable: ["getTimetable", getTimetable],
-  get_syllabus_info: ["getSyllabusInfo", getSyllabusInfo],
-  search_syllabus: ["searchSyllabus", searchSyllabus],
-  search_opac: ["searchOpac", searchOpac],
-  get_opac_item: ["getOpacItem", getOpacItem],
-  list_faculty_news: ["listFacultyNews", listFacultyNews],
-  get_faculty_news_item: ["getFacultyNewsItem", getFacultyNewsItem],
-  diff_tasks: ["diffTasks", diffTasks],
-  search_materials: ["searchMaterials", searchMaterials],
-  get_course_updates: ["getCourseUpdates", getCourseUpdates],
-  list_hoppii_items: ["listHoppiiItems", listHoppiiItems],
-  get_hoppii_item: ["getHoppiiItem", getHoppiiItem],
-};
-
 export const MCP_TOOLS = Object.freeze([
   {
     name: "auth_status",
@@ -495,38 +478,60 @@ export const MCP_TOOLS = Object.freeze([
 ]);
 
 const ALLOWED_TOOL_NAMES = new Set(MCP_TOOLS.map((t) => t.name));
+const TOOL_BY_NAME = new Map(MCP_TOOLS.map((tool) => [tool.name, tool]));
+
+const TOOL_HANDLER_NAMES = Object.freeze({
+  auth_status: "getAuthStatus",
+  list_courses: "listCourses",
+  list_items: "listItems",
+  resolve_items: "resolveItems",
+  fetch_items: "fetchItems",
+  get_due_items: "getDueItems",
+  sweep_due_text: "sweepDueText",
+  get_timetable: "getTimetable",
+  get_syllabus_info: "getSyllabusInfo",
+  search_syllabus: "searchSyllabus",
+  search_opac: "searchOpac",
+  get_opac_item: "getOpacItem",
+  list_faculty_news: "listFacultyNews",
+  get_faculty_news_item: "getFacultyNewsItem",
+  diff_tasks: "diffTasks",
+  search_materials: "searchMaterials",
+  get_course_updates: "getCourseUpdates",
+  list_hoppii_items: "listHoppiiItems",
+  get_hoppii_item: "getHoppiiItem",
+});
+
+const DEFAULT_HANDLERS = Object.freeze({
+  getAuthStatus,
+  listCourses,
+  listItems,
+  resolveItems,
+  fetchItems,
+  getDueItems,
+  sweepDueText,
+  getTimetable,
+  getSyllabusInfo,
+  searchSyllabus,
+  searchOpac,
+  getOpacItem,
+  listFacultyNews,
+  getFacultyNewsItem,
+  diffTasks,
+  searchMaterials,
+  getCourseUpdates,
+  listHoppiiItems,
+  getHoppiiItem,
+});
+
+const HOPPII_TOOLS = new Set(["list_hoppii_items", "get_hoppii_item"]);
+const OPERATIONAL_CONTEXT_KEYS = new Set(["manifestPath", "destRoot", "profileDir", "port", "headed"]);
 
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function assertAllowedKeys(args, allowedKeys, toolName) {
-  for (const key of Object.keys(args)) {
-    if (!allowedKeys.has(key)) {
-      if (toolName === "list_faculty_news" || toolName === "get_faculty_news_item") {
-        throw new UniversityFetchError("INVALID_ARGUMENT", "Unknown faculty news parameter.");
-      }
-      throw new UniversityFetchError(
-        "INVALID_ARGUMENT",
-        `Unknown parameter "${key}" for tool "${toolName}".`,
-        { tool: toolName, parameter: key }
-      );
-    }
-  }
-}
-
-function parseConcurrency(value) {
-  if (value === undefined) return 4;
-  if (!Number.isInteger(value) || value < 1 || value > 6) {
-    throw new UniversityFetchError(
-      "INVALID_ARGUMENT",
-      "Parameter \"concurrency\" must be an integer between 1 and 6."
-    );
-  }
-  return value;
-}
-
-function stripPendingPath(value) {
+export function stripPendingPath(value) {
   if (!value || typeof value !== "object") return value;
   if (Array.isArray(value)) return value.map(stripPendingPath);
   const out = {};
@@ -546,14 +551,350 @@ function stripPendingPath(value) {
   return out;
 }
 
-function formatErrorPayload(err) {
-  if (err instanceof UniversityFetchError) {
-    return stripPendingPath(err.toJSON());
+export function validateMcpToolArgs(toolName, args) {
+  const tool = TOOL_BY_NAME.get(toolName);
+  if (!tool) {
+    throw new UniversityFetchError("INVALID_ARGUMENT", `Unknown MCP tool "${toolName}".`, {
+      tool: toolName,
+    });
   }
+  if (!isPlainObject(args)) {
+    throw new UniversityFetchError("INVALID_ARGUMENT", "Tool arguments must be a JSON object.");
+  }
+  const allowed = new Set(Object.keys(tool.inputSchema?.properties ?? {}));
+  for (const key of Object.keys(args)) {
+    if (!allowed.has(key)) {
+      if (toolName === "list_faculty_news" || toolName === "get_faculty_news_item") {
+        throw new UniversityFetchError("INVALID_ARGUMENT", "Unknown faculty news parameter.");
+      }
+      throw new UniversityFetchError(
+        "INVALID_ARGUMENT",
+        `Unknown parameter "${key}" for tool "${toolName}".`,
+        { tool: toolName, parameter: key }
+      );
+    }
+  }
+  return args;
+}
+
+export function parseMcpConcurrency(value) {
+  if (value === undefined) return 4;
+  if (!Number.isInteger(value) || value < 1 || value > 6) {
+    throw new UniversityFetchError(
+      "INVALID_ARGUMENT",
+      'Parameter "concurrency" must be an integer between 1 and 6.'
+    );
+  }
+  return value;
+}
+
+export function formatToolErrorPayload(err) {
+  if (err instanceof UniversityFetchError) {
+    try {
+      return stripPendingPath(err.toJSON());
+    } catch {
+      // Fall through to the generic error shape.
+    }
+  }
+  const rawMessage =
+    err?.message !== undefined && err?.message !== null ? String(err.message) : String(err);
   return {
-    code: err?.code || "INTERNAL_ERROR",
-    message: err?.message || String(err),
+    code: "INTERNAL_ERROR",
+    message: redactText(rawMessage),
   };
+}
+
+export function isAllFailedResult(toolName, result) {
+  if (toolName === "get_syllabus_info") {
+    return (
+      Array.isArray(result?.courses) &&
+      result.courses.length > 0 &&
+      result.courses.every((course) => course?.error)
+    );
+  }
+  return result?.ok === false;
+}
+
+function resolveToolHandler(toolName, handlers = {}) {
+  const handlerName = TOOL_HANDLER_NAMES[toolName];
+  if (handlers && typeof handlers === "object") {
+    if (typeof handlers[handlerName] === "function") return handlers[handlerName];
+    if (typeof handlers[toolName] === "function") return handlers[toolName];
+  }
+  return DEFAULT_HANDLERS[handlerName];
+}
+
+function pickContextKeys(source, keys) {
+  const out = {};
+  for (const key of keys) {
+    if (source[key] !== undefined) out[key] = source[key];
+  }
+  return out;
+}
+
+function baseContextOverrides(contextOverrides) {
+  const out = {};
+  if (!isPlainObject(contextOverrides)) return out;
+  for (const [key, value] of Object.entries(contextOverrides)) {
+    if (!OPERATIONAL_CONTEXT_KEYS.has(key) && value !== undefined) out[key] = value;
+  }
+  return out;
+}
+
+/**
+ * Single validated dispatch for all 19 MCP tools. Shared by the MCP server
+ * and the CLI parity dispatcher so argument validation, defaults, handler
+ * invocation, Hoppii sanitization, and returned-result normalization stay
+ * identical.
+ */
+export async function executeValidatedMcpTool(
+  toolName,
+  rawArgs,
+  {
+    handlers = {},
+    contextOverrides = {},
+    defaultActor = process.env.UNIVERSITY_FETCH_ACTOR || "mcp",
+    enforceHeadedFalse = false,
+    skipShapeValidation = false,
+  } = {}
+) {
+  const args = validateMcpToolArgs(toolName, rawArgs);
+  const context = isPlainObject(contextOverrides) ? contextOverrides : {};
+  const baseContext = baseContextOverrides(context);
+  const pick = (keys) => pickContextKeys(context, keys);
+  const coreBrowserTool =
+    toolName === "list_courses" ||
+    toolName === "list_items" ||
+    toolName === "resolve_items" ||
+    toolName === "fetch_items";
+  const headed = enforceHeadedFalse
+    ? coreBrowserTool || context.headed !== undefined
+      ? false
+      : undefined
+    : context.headed;
+  const headedContext = headed !== undefined ? { headed } : {};
+  const impl = resolveToolHandler(toolName, handlers);
+  if (typeof impl !== "function") {
+    throw new UniversityFetchError("INTERNAL_ERROR", `No handler available for "${toolName}".`);
+  }
+
+  let result;
+  switch (toolName) {
+    case "auth_status": {
+      const status = await impl({ ...baseContext });
+      const sanitizedStatus = publicResult(status);
+      const resolveBackend =
+        typeof handlers?.resolveCredentialBackend === "function"
+          ? handlers.resolveCredentialBackend
+          : resolveCredentialBackend;
+      const backend = publicResult(
+        status?.webclass?.backend ?? status?.moodle?.backend ?? resolveBackend({ ...baseContext })
+      );
+      // `publicResult` intentionally redacts keys named `auth`; sanitize the status
+      // object itself first so the structured auth-status payload is preserved safely.
+      result = { ok: true, backend, auth: sanitizedStatus, keychain: sanitizedStatus };
+      break;
+    }
+    case "list_courses": {
+      result = await impl({
+        ...baseContext,
+        ...pick(["profileDir", "port"]),
+        source: args.source === undefined ? "all" : args.source,
+        ...headedContext,
+      });
+      break;
+    }
+    case "list_items": {
+      result = await impl({
+        ...baseContext,
+        ...pick(["manifestPath", "profileDir", "port"]),
+        source: args.source,
+        course: args.course,
+        ...headedContext,
+      });
+      break;
+    }
+    case "resolve_items": {
+      if (args.item_ids !== undefined && !Array.isArray(args.item_ids)) {
+        throw new UniversityFetchError(
+          "INVALID_ARGUMENT",
+          'Parameter "item_ids" must be an array of strings.'
+        );
+      }
+      if (args.all !== undefined && typeof args.all !== "boolean") {
+        throw new UniversityFetchError(
+          "INVALID_ARGUMENT",
+          'Parameter "all" must be a boolean.'
+        );
+      }
+      const concurrency = parseMcpConcurrency(args.concurrency);
+      result = await impl({
+        ...baseContext,
+        ...pick(["manifestPath", "profileDir", "port"]),
+        source: args.source,
+        course: args.course,
+        itemIds: args.item_ids ?? [],
+        all: Boolean(args.all),
+        concurrency,
+        ...headedContext,
+      });
+      break;
+    }
+    case "fetch_items": {
+      const resolvedItems = args.resolved_items;
+      if (!skipShapeValidation) {
+        const isArrayInput = Array.isArray(resolvedItems) && resolvedItems.length > 0;
+        const isEnvelopeInput =
+          isPlainObject(resolvedItems) &&
+          Array.isArray(resolvedItems.resolved) &&
+          (resolvedItems.ok === false || resolvedItems.resolved.length > 0);
+        if (!isArrayInput && !isEnvelopeInput) {
+          throw new UniversityFetchError(
+            "INVALID_ARGUMENT",
+            'Parameter "resolved_items" must be a non-empty array of resolved item objects or a resolve_items output object.'
+          );
+        }
+      }
+      if (args.actor !== undefined && (typeof args.actor !== "string" || !args.actor.trim())) {
+        throw new UniversityFetchError(
+          "INVALID_ARGUMENT",
+          'Parameter "actor" must be a non-empty string.'
+        );
+      }
+      if (args.include_bundles !== undefined && typeof args.include_bundles !== "boolean") {
+        throw new UniversityFetchError(
+          "INVALID_ARGUMENT",
+          'Parameter "include_bundles" must be a boolean.'
+        );
+      }
+      if (args.force !== undefined && typeof args.force !== "boolean") {
+        throw new UniversityFetchError(
+          "INVALID_ARGUMENT",
+          'Parameter "force" must be a boolean.'
+        );
+      }
+      const concurrency = parseMcpConcurrency(args.concurrency);
+      result = await impl({
+        ...baseContext,
+        ...pick(["manifestPath", "destRoot", "profileDir", "port"]),
+        resolvedItems,
+        actor: args.actor ? args.actor.trim() : defaultActor,
+        includeBundles: Boolean(args.include_bundles),
+        force: Boolean(args.force),
+        concurrency,
+        ...headedContext,
+      });
+      break;
+    }
+    case "get_due_items": {
+      if (args.include_body !== undefined && typeof args.include_body !== "boolean") {
+        throw new UniversityFetchError("INVALID_ARGUMENT", "Invalid include_body flag.");
+      }
+      result = await impl({
+        ...baseContext,
+        ...pick(["manifestPath", "profileDir", "port"]),
+        ...args,
+        include_body: args.include_body === undefined ? true : args.include_body,
+        ...headedContext,
+      });
+      break;
+    }
+    case "sweep_due_text": {
+      result = await impl({
+        ...baseContext,
+        ...pick(["manifestPath", "profileDir", "port"]),
+        ...args,
+        ...headedContext,
+      });
+      break;
+    }
+    case "get_timetable": {
+      result = await impl({
+        ...baseContext,
+        ...pick(["profileDir", "port"]),
+        ...args,
+        ...headedContext,
+      });
+      break;
+    }
+    case "get_syllabus_info": {
+      result = await impl({
+        ...baseContext,
+        ...pick(["profileDir", "port"]),
+        ...args,
+        ...headedContext,
+      });
+      break;
+    }
+    case "search_syllabus":
+    case "search_opac":
+    case "get_opac_item":
+    case "list_faculty_news":
+    case "get_faculty_news_item": {
+      result = await impl({
+        ...args,
+        ...pickContextKeys(context, ["cacheDir", "env", "runtimeConfig"]),
+      });
+      break;
+    }
+    case "diff_tasks": {
+      result = await impl({
+        ...baseContext,
+        ...pick(["manifestPath", "profileDir", "port"]),
+        ...args,
+        ...headedContext,
+      });
+      break;
+    }
+    case "search_materials": {
+      if (context.manifestPath !== undefined || context.courseMapPath !== undefined) {
+        result = await impl(
+          { ...args },
+          { manifestPath: context.manifestPath, courseMapPath: context.courseMapPath }
+        );
+      } else {
+        result = await impl({ ...args });
+      }
+      break;
+    }
+    case "get_course_updates": {
+      result = await impl({
+        ...baseContext,
+        ...pick(["manifestPath", "profileDir", "port"]),
+        ...args,
+        ...headedContext,
+      });
+      break;
+    }
+    case "list_hoppii_items": {
+      const hoppiiArgs = { ...args };
+      if (hoppiiArgs.source === undefined) hoppiiArgs.source = "all";
+      if (hoppiiArgs.refresh === undefined) hoppiiArgs.refresh = false;
+      result = await impl({
+        ...baseContext,
+        ...pick(["profileDir", "port"]),
+        ...hoppiiArgs,
+        ...headedContext,
+      });
+      break;
+    }
+    case "get_hoppii_item": {
+      const hoppiiArgs = { ...args };
+      if (hoppiiArgs.refresh === undefined) hoppiiArgs.refresh = false;
+      result = await impl({
+        ...baseContext,
+        ...pick(["profileDir", "port"]),
+        ...hoppiiArgs,
+        ...headedContext,
+      });
+      break;
+    }
+    default:
+      throw new UniversityFetchError("INTERNAL_ERROR", `Unhandled MCP tool "${toolName}".`);
+  }
+
+  const safeResult = HOPPII_TOOLS.has(toolName) ? sanitizeHoppiiValue(result) : result;
+  return stripPendingPath(safeResult);
 }
 
 function makeToolResult(payload, { isError = payload.ok === false } = {}) {
@@ -588,16 +929,8 @@ export function createMcpHandler({
   handlers = {},
   defaultActor = process.env.UNIVERSITY_FETCH_ACTOR || "mcp",
 } = {}) {
-  const impl = {
-    getAuthStatus: handlers.getAuthStatus || getAuthStatus,
-    listCourses: handlers.listCourses || listCourses,
-    listItems: handlers.listItems || listItems,
-    resolveItems: handlers.resolveItems || resolveItems,
-    fetchItems: handlers.fetchItems || fetchItems,
-  };
-
   async function callTool(name, rawArgs) {
-    const hoppii = name === "list_hoppii_items" || name === "get_hoppii_item";
+    const hoppii = HOPPII_TOOLS.has(name);
     if (!ALLOWED_TOOL_NAMES.has(name)) {
       throw Object.assign(new Error(`Unknown or disallowed tool: ${name}`), {
         jsonRpcCode: -32602,
@@ -619,142 +952,28 @@ export function createMcpHandler({
     }
 
     try {
-      if (Object.hasOwn(crossReadHandlers, name)) {
-        const tool = crossReadTools.find(tool => tool.name === name);
-        assertAllowedKeys(args, new Set(Object.keys(tool.inputSchema.properties)), name);
-        const [handlerName, implementation] = crossReadHandlers[name];
-        const payload = await (handlers[handlerName] ?? implementation)(args);
-        const allFailed = name === "get_syllabus_info"
-          ? payload.courses?.length > 0 && payload.courses.every(course => course.error)
-          : payload.ok === false;
-        return makeToolResult(hoppii ? sanitizeHoppiiValue(payload) : payload, { isError: allFailed });
-      }
+      const payload = await executeValidatedMcpTool(name, args, {
+        handlers,
+        contextOverrides: {},
+        defaultActor,
+        enforceHeadedFalse: true,
+      });
       if (name === "auth_status") {
-        assertAllowedKeys(args, new Set(), name);
-        const status = await impl.getAuthStatus();
-        const sanitizedStatus = publicResult(status);
-        const backend = publicResult(
-          status?.webclass?.backend ?? status?.moodle?.backend ?? resolveCredentialBackend()
-        );
-        // `publicResult` intentionally redacts keys named `auth`; sanitize the status
-        // object itself first so the structured auth-status payload is preserved safely.
+        // `publicResult` intentionally redacts keys named `auth`; the status
+        // object itself was sanitized above so this shape is preserved safely.
         return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify({
-                ok: true,
-                backend,
-                auth: sanitizedStatus,
-                keychain: sanitizedStatus,
-              }),
-            },
-          ],
+          content: [{ type: "text", text: JSON.stringify(payload) }],
           isError: false,
         };
       }
-
-      if (name === "list_courses") {
-        assertAllowedKeys(args, new Set(["source"]), name);
-        const source = args.source ?? "all";
-        const result = await impl.listCourses({
-          source,
-          headed: false,
-        });
-        return makeToolResult(result);
-      }
-
-      if (name === "list_items") {
-        assertAllowedKeys(args, new Set(["source", "course"]), name);
-        const result = await impl.listItems({
-          source: args.source,
-          course: args.course,
-          headed: false,
-        });
-        return makeToolResult(result);
-      }
-
-      if (name === "resolve_items") {
-        assertAllowedKeys(
-          args,
-          new Set(["source", "course", "item_ids", "all", "concurrency"]),
-          name
-        );
-        if (args.item_ids !== undefined && !Array.isArray(args.item_ids)) {
-          throw new UniversityFetchError(
-            "INVALID_ARGUMENT",
-            'Parameter "item_ids" must be an array of strings.'
-          );
-        }
-        if (args.all !== undefined && typeof args.all !== "boolean") {
-          throw new UniversityFetchError(
-            "INVALID_ARGUMENT",
-            'Parameter "all" must be a boolean.'
-          );
-        }
-        const concurrency = parseConcurrency(args.concurrency);
-        const result = await impl.resolveItems({
-          source: args.source,
-          course: args.course,
-          itemIds: args.item_ids ?? [],
-          all: Boolean(args.all),
-          concurrency,
-          headed: false,
-        });
-        return makeToolResult(result);
-      }
-
-      if (name === "fetch_items") {
-        assertAllowedKeys(
-          args,
-          new Set(["resolved_items", "actor", "include_bundles", "force", "concurrency"]),
-          name
-        );
-        const ri = args.resolved_items;
-        const isArrayInput = Array.isArray(ri) && ri.length > 0;
-        const isEnvelopeInput = isPlainObject(ri) && Array.isArray(ri.resolved) && (ri.ok === false || ri.resolved.length > 0);
-        if (!isArrayInput && !isEnvelopeInput) {
-          throw new UniversityFetchError(
-            "INVALID_ARGUMENT",
-            'Parameter "resolved_items" must be a non-empty array of resolved item objects or a resolve_items output object.'
-          );
-        }
-        if (args.actor !== undefined && (typeof args.actor !== "string" || !args.actor.trim())) {
-          throw new UniversityFetchError(
-            "INVALID_ARGUMENT",
-            'Parameter "actor" must be a non-empty string.'
-          );
-        }
-        if (args.include_bundles !== undefined && typeof args.include_bundles !== "boolean") {
-          throw new UniversityFetchError(
-            "INVALID_ARGUMENT",
-            'Parameter "include_bundles" must be a boolean.'
-          );
-        }
-        if (args.force !== undefined && typeof args.force !== "boolean") {
-          throw new UniversityFetchError(
-            "INVALID_ARGUMENT",
-            'Parameter "force" must be a boolean.'
-          );
-        }
-        const concurrency = parseConcurrency(args.concurrency);
-        const result = await impl.fetchItems({
-          resolvedItems: args.resolved_items,
-          actor: args.actor ? args.actor.trim() : defaultActor,
-          includeBundles: Boolean(args.include_bundles),
-          force: Boolean(args.force),
-          concurrency,
-          headed: false,
-        });
-        return makeToolResult(result);
-      }
-
-      throw Object.assign(new Error(`Unknown tool: ${name}`), { jsonRpcCode: -32602 });
+      return makeToolResult(payload, { isError: isAllFailedResult(name, payload) });
     } catch (err) {
       if (err?.jsonRpcCode) {
         throw err;
       }
-      const formattedError = hoppii ? sanitizeHoppiiValue(formatErrorPayload(err)) : formatErrorPayload(err);
+      const formattedError = hoppii
+        ? sanitizeHoppiiValue(formatToolErrorPayload(err))
+        : formatToolErrorPayload(err);
       return makeToolResult(
         {
           ok: false,

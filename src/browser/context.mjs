@@ -5,7 +5,6 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { chromium } from "playwright";
 import { BrowserConnectionError, DEFAULT_URLS, SessionRequiredError, UniversityFetchError } from "../core/schema.mjs";
 import { assertReadOnlyNavigationUrl, assertSafeResolveUrl, auditedRequest, installReadOnlyRouteGuard, isLoginEndpoint } from "../core/safety.mjs";
 import { prepareSources, releaseManualLoginVpnSession, releasePersistedManualLoginVpnSession, vpnWarning, withMoodleVpnFallback } from "../core/vpn.mjs";
@@ -53,6 +52,150 @@ const CHROMIUM_LAUNCH_ENV_KEYS = Object.freeze([
   "CHROME_EXECUTABLE_PATH",
   "SYSTEMROOT",
 ]);
+
+const CHROMIUM_INSTALL_REMEDIATION = "npx playwright install chromium";
+const AUTH_FREE_BROWSER_COMMAND_SCOPE =
+  "auth-free commands (search-opac, search-syllabus, list-faculty-news, search-materials, site) work without it";
+
+let loadedChromium = null;
+let playwrightChromiumPromise = null;
+
+function playwrightNotInstalledError(cause) {
+  const details = {
+    reason: "playwright_not_installed",
+    remediation: `npm install && ${CHROMIUM_INSTALL_REMEDIATION}`,
+    install_command: CHROMIUM_INSTALL_REMEDIATION,
+  };
+  if (cause && typeof cause.code === "string" && cause.code) {
+    details.cause_code = cause.code;
+  }
+  return new BrowserConnectionError(
+    `Playwright is not installed. Browser-based LMS operations (login, WebClass, Moodle, Hoppii) require Playwright Chromium; ${AUTH_FREE_BROWSER_COMMAND_SCOPE}. Run \`npm install && ${CHROMIUM_INSTALL_REMEDIATION}\` (or run \`./scripts/install.sh\`).`,
+    details
+  );
+}
+
+function chromiumNotInstalledError(cause) {
+  const details = {
+    reason: "chromium_not_installed",
+    remediation: CHROMIUM_INSTALL_REMEDIATION,
+    install_command: CHROMIUM_INSTALL_REMEDIATION,
+  };
+  if (cause && typeof cause.code === "string" && cause.code) {
+    details.cause_code = cause.code;
+  }
+  return new BrowserConnectionError(
+    `Playwright Chromium is not installed or not executable. Browser-based LMS operations (login, WebClass, Moodle, Hoppii) require Playwright Chromium; ${AUTH_FREE_BROWSER_COMMAND_SCOPE}. Run \`${CHROMIUM_INSTALL_REMEDIATION}\` (or re-run \`./scripts/install.sh\` without \`--skip-browser\`).`,
+    details
+  );
+}
+
+function chromiumFromPlaywrightModule(mod) {
+  const chromium = mod?.chromium ?? mod?.default?.chromium;
+  if (!chromium || typeof chromium.executablePath !== "function") {
+    throw playwrightNotInstalledError();
+  }
+  return chromium;
+}
+
+export async function loadPlaywrightChromium({ importPlaywright } = {}) {
+  const importer =
+    typeof importPlaywright === "function"
+      ? importPlaywright
+      : () => import("playwright");
+  if (typeof importPlaywright === "function") {
+    let mod;
+    try {
+      mod = await importer();
+    } catch (err) {
+      throw playwrightNotInstalledError(err);
+    }
+    return chromiumFromPlaywrightModule(mod);
+  }
+  if (loadedChromium) return loadedChromium;
+  if (!playwrightChromiumPromise) {
+    playwrightChromiumPromise = (async () => {
+      let mod;
+      try {
+        mod = await importer();
+      } catch (err) {
+        throw playwrightNotInstalledError(err);
+      }
+      const chromium = chromiumFromPlaywrightModule(mod);
+      loadedChromium = chromium;
+      return chromium;
+    })().catch((err) => {
+      playwrightChromiumPromise = null;
+      throw err;
+    });
+  }
+  return playwrightChromiumPromise;
+}
+
+function validateChromiumExecutable(chromium) {
+  let exePath;
+  try {
+    exePath = chromium.executablePath();
+  } catch (err) {
+    throw chromiumNotInstalledError(err);
+  }
+  if (typeof exePath !== "string" || !exePath.trim()) {
+    throw chromiumNotInstalledError();
+  }
+  try {
+    const stat = fs.statSync(exePath);
+    if (!stat.isFile()) {
+      throw Object.assign(new Error("Chromium executable is not a regular file."), {
+        code: "ENOENT",
+      });
+    }
+    fs.accessSync(
+      exePath,
+      process.platform === "win32" ? fs.constants.F_OK : fs.constants.X_OK
+    );
+  } catch (err) {
+    throw chromiumNotInstalledError(err);
+  }
+  return exePath;
+}
+
+export async function resolveChromiumExecutablePath({ importPlaywright, chromium } = {}) {
+  const pwChromium = chromium ?? await loadPlaywrightChromium({ importPlaywright });
+  return validateChromiumExecutable(pwChromium);
+}
+
+async function resolveExpectedChromiumExecutable() {
+  return resolveChromiumExecutablePath();
+}
+
+function manualLoginChromiumNotInstalledError(err) {
+  if (
+    err?.code === "BROWSER_CONNECTION_ERROR" &&
+    err?.details?.reason === "chromium_not_installed"
+  ) {
+    // Manual login has historically reported launch setup failures as
+    // BROWSER_LAUNCH_ERROR. Keep that code for backward compatibility while
+    // aligning reason, remediation, and install guidance with CDP/pipe launches.
+    return new UniversityFetchError("BROWSER_LAUNCH_ERROR", err.message, err.details);
+  }
+  return err;
+}
+
+function chromiumLaunchError(err) {
+  const details = {
+    reason: classifyBrowserLaunchError(err),
+    remediation: CHROMIUM_INSTALL_REMEDIATION,
+    install_command: CHROMIUM_INSTALL_REMEDIATION,
+  };
+  if (err && typeof err.code === "string" && err.code) {
+    details.cause_code = err.code;
+  }
+  return new UniversityFetchError(
+    "BROWSER_LAUNCH_ERROR",
+    `Could not launch dedicated Chromium browser. Run \`${CHROMIUM_INSTALL_REMEDIATION}\` (or re-run \`./scripts/install.sh\` without \`--skip-browser\`) if Playwright Chromium is not installed or not executable.`,
+    details
+  );
+}
 
 function classifyBrowserLaunchError(err) {
   const code = err?.code;
@@ -765,26 +908,29 @@ async function assertBrowserPortAvailableForLaunch(port, extra = {}) {
   await assertBrowserPortBindable(port, extra);
 }
 
-function assertChromiumExecutableAvailable() {
+async function assertChromiumExecutableAvailable() {
+  const chromium = await loadPlaywrightChromium();
   let exePath;
   try {
     exePath = chromium.executablePath();
   } catch (err) {
-    throw new UniversityFetchError(
-      "BROWSER_LAUNCH_ERROR",
-      "Could not launch dedicated Chromium browser.",
-      { reason: classifyBrowserLaunchError(err) }
-    );
+    throw chromiumLaunchError(err);
   }
   try {
-    fs.accessSync(exePath, fs.constants.X_OK);
-  } catch (err) {
-    throw new UniversityFetchError(
-      "BROWSER_LAUNCH_ERROR",
-      "Could not launch dedicated Chromium browser.",
-      { reason: classifyBrowserLaunchError(err) }
+    const stat = fs.statSync(exePath);
+    if (!stat.isFile()) {
+      throw Object.assign(new Error("Chromium executable is not a regular file."), {
+        code: "ENOENT",
+      });
+    }
+    fs.accessSync(
+      exePath,
+      process.platform === "win32" ? fs.constants.F_OK : fs.constants.X_OK
     );
+  } catch (err) {
+    throw chromiumLaunchError(err);
   }
+  return exePath;
 }
 
 function signalSpawnedProcessTree(pid, signal) {
@@ -912,7 +1058,16 @@ export async function spawnDedicatedChromium({
       }
     );
   }
-  const exePath = chromium.executablePath();
+  const chromium = await loadPlaywrightChromium();
+  let exePath;
+  try {
+    exePath = chromium.executablePath();
+  } catch (err) {
+    throw chromiumLaunchError(err);
+  }
+  if (typeof exePath !== "string" || !exePath.trim()) {
+    throw chromiumLaunchError({ code: "ENOENT" });
+  }
   const args = buildChromiumArgs({
     profileDir,
     port,
@@ -929,11 +1084,7 @@ export async function spawnDedicatedChromium({
       env: buildChromiumLaunchEnv(env),
     });
   } catch (err) {
-    throw new UniversityFetchError(
-      "BROWSER_LAUNCH_ERROR",
-      "Could not launch dedicated Chromium browser.",
-      { reason: classifyBrowserLaunchError(err) }
-    );
+    throw chromiumLaunchError(err);
   }
 
   await new Promise((resolve, reject) => {
@@ -948,13 +1099,7 @@ export async function spawnDedicatedChromium({
       if (settled) return;
       settled = true;
       cleanup();
-      reject(
-        new UniversityFetchError(
-          "BROWSER_LAUNCH_ERROR",
-          "Could not launch dedicated Chromium browser.",
-          { reason: classifyBrowserLaunchError(err) }
-        )
-      );
+      reject(chromiumLaunchError(err));
     };
     const onSpawn = () => {
       if (settled) return;
@@ -971,7 +1116,7 @@ export async function spawnDedicatedChromium({
         new UniversityFetchError(
           "BROWSER_LAUNCH_ERROR",
           "Could not launch dedicated Chromium browser.",
-          { reason: "timeout" }
+          { reason: "timeout", remediation: CHROMIUM_INSTALL_REMEDIATION }
         )
       );
     }, launchTimeoutMs);
@@ -1009,7 +1154,7 @@ function resolveBinary(candidates) {
   return candidates[candidates.length - 1];
 }
 
-function verifyBrowserOwner(dir, port, env = process.env) {
+function verifyBrowserOwner(dir, port, env = process.env, { expectedExecutable } = {}) {
   assertNoChildProcessDebug(env);
   try {
     const pid = Number(fs.readFileSync(pidFilePath(dir), "utf8"));
@@ -1021,13 +1166,37 @@ function verifyBrowserOwner(dir, port, env = process.env) {
     const birth = execFileSync(psBin, ["-p", String(pid), "-o", "lstart="], { encoding: "utf8" }).trim();
     const stamp = path.join(dir, ".university-fetch-browser.identity");
     const command = execFileSync(psBin, ["-ww", "-p", String(pid), "-o", "command="], { encoding: "utf8" }).trim();
-    const expectedExecutable = chromium.executablePath();
-    const expectedExecutablePresent =
-      typeof expectedExecutable === "string" &&
-      expectedExecutable.length > 0 &&
-      fs.existsSync(expectedExecutable);
+    let resolvedExpectedExecutable =
+      typeof expectedExecutable === "string" && expectedExecutable.trim()
+        ? expectedExecutable
+        : null;
+    if (!resolvedExpectedExecutable && loadedChromium) {
+      try {
+        const candidate = loadedChromium.executablePath();
+        if (typeof candidate === "string" && candidate.trim()) {
+          resolvedExpectedExecutable = candidate;
+        }
+      } catch {
+        resolvedExpectedExecutable = null;
+      }
+    }
+    // Fail closed: never reuse or terminate a process unless its executable
+    // identity can be positively verified against Playwright Chromium.
+    if (typeof resolvedExpectedExecutable !== "string" || !resolvedExpectedExecutable.trim()) {
+      throw new Error("Chromium executable identity unavailable.");
+    }
+    try {
+      const stat = fs.statSync(resolvedExpectedExecutable);
+      if (!stat.isFile()) throw new Error("Chromium executable is not a regular file.");
+      fs.accessSync(
+        resolvedExpectedExecutable,
+        process.platform === "win32" ? fs.constants.F_OK : fs.constants.X_OK
+      );
+    } catch {
+      throw new Error("Chromium executable identity unavailable.");
+    }
     if (listeners.length === 0 || !listeners.every(id => Number(id) === pid) ||
-        (expectedExecutablePresent && !command.startsWith(expectedExecutable + " ")) ||
+        !command.startsWith(resolvedExpectedExecutable + " ") ||
         !(" " + command + " ").includes(" --user-data-dir=" + dir + " ") ||
         !(" " + command + " ").includes(" --remote-debugging-port=" + port + " ")) throw new Error();
     const identity = JSON.stringify({ pid, birth, port });
@@ -1120,11 +1289,21 @@ export async function stopDedicatedBrowser({
   let stopped = false;
   let verificationError = null;
   const warnings = [];
+  let expectedExecutable = null;
+  // Resolve executable identity lazily: a no-op browser-stop on a free port must
+  // succeed even when Playwright is not installed.
+  const resolveOwnerExecutable = async () => {
+    if (expectedExecutable === null) {
+      expectedExecutable = await resolveExpectedChromiumExecutable();
+    }
+    return expectedExecutable;
+  };
 
   const cdpOnPort = await isCdpAlive(port);
   if (cdpOnPort) {
     try {
-      const verifiedPid = verifyBrowserOwner(resolvedDir, port, env);
+      const ownerExecutable = await resolveOwnerExecutable();
+      const verifiedPid = verifyBrowserOwner(resolvedDir, port, env, { expectedExecutable: ownerExecutable });
       const targetPid = Number.isSafeInteger(verifiedPid) && verifiedPid > 0 ? verifiedPid : recordedPid;
       if (targetPid !== null) {
         const stoppedOk = await terminateVerifiedDedicatedBrowser(resolvedDir, port, targetPid);
@@ -1146,7 +1325,8 @@ export async function stopDedicatedBrowser({
     const recordedCdp = await isCdpAlive(recordedPort);
     if (recordedCdp) {
       try {
-        const verifiedPid = verifyBrowserOwner(resolvedDir, recordedPort, env);
+        const ownerExecutable = await resolveOwnerExecutable();
+        const verifiedPid = verifyBrowserOwner(resolvedDir, recordedPort, env, { expectedExecutable: ownerExecutable });
         const targetPid = Number.isSafeInteger(verifiedPid) && verifiedPid > 0 ? verifiedPid : recordedPid;
         if (targetPid !== null) {
           const stoppedOk = await terminateVerifiedDedicatedBrowser(resolvedDir, recordedPort, targetPid);
@@ -1477,8 +1657,23 @@ async function openPipeProfile(profileDir, headed, port, env, runtimeConfig, {
   let launch = pipeProfiles.get(profileDir);
   if (!launch) {
     launch = (async () => {
-      // If a dedicated CDP daemon (e.g. from `login` or a prior CLI run) still holds this
-      // profile's SingletonLock, verify ownership, preserve its Session Cookies, and hand off cleanly.
+      const chromium = await loadPlaywrightChromium();
+      let executablePath = null;
+      let chromiumCheckError = null;
+      let rawExecutablePath = "";
+      try {
+        executablePath = validateChromiumExecutable(chromium);
+      } catch (err) {
+        chromiumCheckError = err;
+        try {
+          const candidate = chromium.executablePath();
+          if (typeof candidate === "string") rawExecutablePath = candidate;
+        } catch {
+          rawExecutablePath = "";
+        }
+      }
+      // Detect any dedicated CDP daemon (e.g. from `login` or a prior CLI run)
+      // before deciding whether this launch may migrate its cookies or stop it.
       let migratedCookies = [];
       let hasMigratedDedicated = false;
       let existingPort = null;
@@ -1492,10 +1687,27 @@ async function openPipeProfile(profileDir, headed, port, env, runtimeConfig, {
           }
         }
       }
+      if (chromiumCheckError) {
+        const rawExecutablePathExists =
+          typeof rawExecutablePath === "string" &&
+          rawExecutablePath.length > 0 &&
+          fs.existsSync(rawExecutablePath);
+        // Fail fast before touching an existing CDP browser whenever the
+        // Chromium executable cannot be validated. Also reject existing
+        // non-executable files/directories immediately so callers receive the
+        // actionable chromium_not_installed error. A missing executable path
+        // with no existing browser keeps the legacy launch attempt so the
+        // launch failure classification/remediation remains compatible.
+        if (existingPort !== null || rawExecutablePathExists) {
+          throw chromiumCheckError;
+        }
+      }
+      // If a dedicated CDP daemon still holds this profile's SingletonLock,
+      // verify ownership, preserve its Session Cookies, and hand off cleanly.
       if (existingPort !== null) {
         let owned = false;
         try {
-          verifyBrowserOwner(profileDir, existingPort, env);
+          verifyBrowserOwner(profileDir, existingPort, env, { expectedExecutable: executablePath });
           owned = true;
         } catch (err) {
           if (err?.code === "INSECURE_DEBUG_ENV") throw err;
@@ -1525,20 +1737,31 @@ async function openPipeProfile(profileDir, headed, port, env, runtimeConfig, {
       assertNoChildProcessDebug(launchEnv);
       assertNoUnsafePlaywrightDebug(launchEnv);
       const args = appendMockKeychainArg(["--lang=ja-JP"], useMockKeychain);
+      const launchOptions = {
+        channel: "chromium",
+        headless: !headed,
+        chromiumSandbox: true,
+        viewport: DEFAULT_VIEWPORT,
+        args,
+        timeout: launchTimeoutMs,
+        handleSIGINT: false,
+        handleSIGTERM: false,
+        env: buildChromiumLaunchEnv(launchEnv),
+      };
+      if (chromiumCheckError) {
+        if (!rawExecutablePath) throw chromiumCheckError;
+        launchOptions.executablePath = rawExecutablePath;
+      }
       let context;
       try {
-        context = await chromium.launchPersistentContext(profileDir, {
-          channel: "chromium",
-          headless: !headed,
-          chromiumSandbox: true,
-          viewport: DEFAULT_VIEWPORT,
-          args,
-          timeout: launchTimeoutMs,
-          handleSIGINT: false,
-          handleSIGTERM: false,
-          env: buildChromiumLaunchEnv(launchEnv),
-        });
+        context = await chromium.launchPersistentContext(profileDir, launchOptions);
       } catch (err) {
+        if (
+          chromiumCheckError &&
+          /executable (?:does not|doesn't) exist/i.test(String(err?.message || ""))
+        ) {
+          throw chromiumNotInstalledError(err);
+        }
         if (err?.code === "INSECURE_DEBUG_ENV" || err?.code === "BROWSER_LAUNCH_ERROR") {
           throw err;
         }
@@ -1594,6 +1817,8 @@ export class DedicatedBrowser {
     const launchTimeoutMs = resolveLaunchTimeoutMs(timeoutMs);
     assertNoUnsafePlaywrightDebug(env);
     ({ port, transport } = resolveBrowserConfig({ port, transport, env, runtimeConfig }));
+    const chromium = await loadPlaywrightChromium();
+    let expectedExecutable = null;
     const resolvedDir = resolveProfileDir(profileDir, env, runtimeConfig);
     const opConfig = { env, runtimeConfig, ...(pythonBin !== undefined ? { pythonBin } : {}) };
     if (transport === "pipe") {
@@ -1623,18 +1848,23 @@ export class DedicatedBrowser {
       port,
       recordedBrowserPresent ? { existing_browser_preserved: true } : {}
     );
+    // Resolve and validate Playwright Chromium before inspecting, verifying,
+    // or migrating any live CDP browser. Missing or non-executable Chromium
+    // fails closed with actionable guidance and leaves the live browser
+    // untouched on both same-port and different-port launches.
+    expectedExecutable = validateChromiumExecutable(chromium);
     let alive = await isCdpAlive(port);
     let migratedCookies = [];
 
     // If a headed daemon is running (e.g. left open after `login`) and a normal headless
     // command is invoked, preserve all Session Cookies and transition cleanly to headless.
     if (alive) {
-      verifyBrowserOwner(resolvedDir, port, env);
+      verifyBrowserOwner(resolvedDir, port, env, { expectedExecutable });
       const currentMode = readDaemonMode(resolvedDir, alive);
       const desiredMode = headed ? "headed" : "headless";
       if (currentMode !== desiredMode) {
         assertCdpPortTransportCompatible(port);
-        assertChromiumExecutableAvailable();
+        expectedExecutable = await assertChromiumExecutableAvailable();
         const capture = await captureDedicatedBrowserCookies(port, launchTimeoutMs);
         if (!capture.ok) {
           throw cookieCaptureFailureError(port, capture);
@@ -1658,8 +1888,8 @@ export class DedicatedBrowser {
           // Resolve and verify the browser recorded for this profile before
           // spawning a replacement; otherwise Chromium's profile lock makes the
           // new launch fail while the old browser is left running.
-          assertChromiumExecutableAvailable();
-          verifyBrowserOwner(resolvedDir, recordedPort, env);
+          expectedExecutable = await assertChromiumExecutableAvailable();
+          verifyBrowserOwner(resolvedDir, recordedPort, env, { expectedExecutable });
           await assertBrowserPortAvailableForLaunch(port, { existing_browser_preserved: true });
           const capture = await captureDedicatedBrowserCookies(recordedPort, launchTimeoutMs);
           if (!capture.ok) {
@@ -1706,6 +1936,7 @@ export class DedicatedBrowser {
 
     if (!alive) {
       await assertBrowserPortAvailableForLaunch(port);
+      expectedExecutable = await resolveChromiumExecutablePath({ chromium });
       spawnedPid = await spawnDedicatedChromium({
         profileDir: resolvedDir,
         port,
@@ -1725,7 +1956,7 @@ export class DedicatedBrowser {
     }
 
     try {
-      verifyBrowserOwner(resolvedDir, port, env);
+      verifyBrowserOwner(resolvedDir, port, env, { expectedExecutable });
       recordConnection("cdp_session");
       const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { timeout: launchTimeoutMs });
       const persistent = browser.contexts()[0];
@@ -1905,7 +2136,8 @@ async function inspectOwnedDedicatedBrowser(profileDir, port, env = process.env)
   if (!cdpInfo) return null;
   let pid;
   try {
-    pid = verifyBrowserOwner(profileDir, port, env);
+    const expectedExecutable = await resolveExpectedChromiumExecutable();
+    pid = verifyBrowserOwner(profileDir, port, env, { expectedExecutable });
   } catch (err) {
     if (err?.code === "INSECURE_DEBUG_ENV") throw err;
     return null;
@@ -1921,6 +2153,7 @@ function classifyCookieCaptureFailure(err) {
 }
 
 async function captureDedicatedBrowserCookies(port, timeoutMs) {
+  const chromium = await loadPlaywrightChromium();
   let browser = null;
   try {
     recordConnection("cdp_session");
@@ -2061,6 +2294,7 @@ function summarizeManualLoginNavigation(attemptedUrls, results) {
 }
 
 async function openUrlsInExistingBrowser(port, urls, timeoutMs) {
+  const chromium = await loadPlaywrightChromium();
   recordConnection("cdp_session");
   const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { timeout: timeoutMs });
   try {
@@ -2092,6 +2326,7 @@ async function openUrlsInExistingBrowser(port, urls, timeoutMs) {
 }
 
 async function restoreCookiesAndOpenUrls(port, cookies, urls, timeoutMs) {
+  const chromium = await loadPlaywrightChromium();
   recordConnection("cdp_session");
   const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { timeout: timeoutMs });
   try {
@@ -2148,6 +2383,7 @@ export async function openManualLoginBrowser({
 } = {}) {
   const normalizedSource = validateManualLoginSource(source);
   assertNoUnsafePlaywrightDebug(env);
+  await loadPlaywrightChromium();
   const options = { mode: vpnMode, env, runtimeConfig, probe };
   let sources = await prepareSources(normalizedSource, ["webclass", "moodle"], options, vpnFallback);
   const warnings = [];
@@ -2258,6 +2494,12 @@ export async function openManualLoginBrowser({
     };
     await writeManualLoginVpnMarker();
 
+    try {
+      await resolveChromiumExecutablePath();
+    } catch (err) {
+      throw manualLoginChromiumNotInstalledError(err);
+    }
+
     const samePortOwned = await inspectOwnedDedicatedBrowser(resolvedDir, port, env);
     if (samePortOwned && samePortOwned.mode === "headed") {
       const navigation = await openUrlsInExistingBrowser(port, urls, launchTimeoutMs);
@@ -2287,7 +2529,7 @@ export async function openManualLoginBrowser({
     if (samePortOwned) {
       // Currently headless: capture all cookies (including session-only cookies)
       // in memory before restarting the same profile as a visible window.
-      assertChromiumExecutableAvailable();
+      await assertChromiumExecutableAvailable();
       const capture = await captureDedicatedBrowserCookies(port, launchTimeoutMs);
       if (!capture.ok) {
         throw cookieCaptureFailureError(port, capture);
@@ -2299,7 +2541,7 @@ export async function openManualLoginBrowser({
       if (recordedPort !== null && recordedPort !== port) {
         const recordedOwned = await inspectOwnedDedicatedBrowser(resolvedDir, recordedPort, env);
         if (recordedOwned) {
-          assertChromiumExecutableAvailable();
+          await assertChromiumExecutableAvailable();
           await assertBrowserPortAvailableForLaunch(port, { existing_browser_preserved: true });
           const capture = await captureDedicatedBrowserCookies(recordedPort, launchTimeoutMs);
           if (!capture.ok) {
@@ -2353,7 +2595,9 @@ export async function openManualLoginBrowser({
     }
 
     try {
-      verifyBrowserOwner(resolvedDir, port, env);
+      verifyBrowserOwner(resolvedDir, port, env, {
+        expectedExecutable: await resolveExpectedChromiumExecutable(),
+      });
     } catch (err) {
       await cleanupFailedSpawn();
       throw err;
