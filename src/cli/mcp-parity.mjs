@@ -75,8 +75,8 @@ const MCP_COMMAND_CATEGORIES = Object.freeze({
 });
 
 const MCP_COMMAND_SIDE_EFFECTS = Object.freeze({
-  fetch_items: "Writes downloaded materials to local course folders and updates manifest.json.",
-  get_course_updates: "Updates the local course listing baseline after a successful listing.",
+  fetch_items: "Writes downloaded materials to local course folders and updates manifest.json. dry_run: true performs no downloads, no course-folder or temporary-stage creation, and no manifest.json/.pending updates or ledger commits (live LMS re-resolution uses the dedicated browser session just like resolve_items).",
+  get_course_updates: "Updates the local course listing baseline after a successful listing. no_commit: true compares against the existing snapshot without writing or updating snapshots.",
   get_hoppii_item: "Opening an unread Hoppii item marks it as read on the Hoppii server.",
 });
 
@@ -403,7 +403,7 @@ const RAW_CLI_COMMAND_FLAGS = {
   ],
   "list-items": [
     "profile-dir", "browser-port", "headed", "vpn-mode", "course-sites", "course-map",
-    "manifest", "source", "course", "args-file",
+    "manifest", "source", "course", "unfetched-only", "kinds", "query", "args-file",
   ],
   "resolve-items": [
     "profile-dir", "browser-port", "headed", "vpn-mode", "course-sites", "course-map",
@@ -411,12 +411,12 @@ const RAW_CLI_COMMAND_FLAGS = {
   ],
   "fetch-items": [
     "profile-dir", "browser-port", "headed", "vpn-mode", "course-sites", "course-map",
-    "manifest", "input", "dest-root", "actor", "include-bundles", "force", "concurrency",
-    "args-file",
+    "manifest", "input", "items", "item-ids", "dry-run", "dest-root", "actor",
+    "include-bundles", "force", "concurrency", "args-file",
   ],
   "get-course-updates": [
     "profile-dir", "browser-port", "headed", "vpn-mode", "course-sites", "course-map",
-    "manifest", "source", "course", "args-file",
+    "manifest", "source", "course", "no-commit", "unfetched-only", "kinds", "args-file",
   ],
   "get-due-items": [
     "profile-dir", "browser-port", "headed", "vpn-mode", "course-sites", "course-map",
@@ -462,7 +462,7 @@ const RAW_CLI_COMMAND_FLAGS = {
   "list-hoppii-items": [
     "profile-dir", "browser-port", "headed", "source", "folder", "range", "scope",
     "message-folder", "message-range", "bulletin-scope", "max-pages", "refresh",
-    "cache-dir", "year", "args-file",
+    "cache-dir", "year", "unread-only", "query", "limit", "since", "args-file",
   ],
   "get-hoppii-item": [
     "profile-dir", "browser-port", "headed", "source", "folder", "range", "scope",
@@ -997,6 +997,34 @@ export function extractToolArgsFromFlags(toolName, flags = {}) {
         );
       }
       out.extensions = tokens;
+      continue;
+    }
+    const strictItemIdsCsv = property === "item_ids" && toolName === "fetch_items";
+    if (property === "kinds" || strictItemIdsCsv) {
+      if (strictItemIdsCsv) {
+        const aliases = mcpPropertyFlagNames(property);
+        const presentAliases = aliases.filter(
+          (name) => Object.hasOwn(flags, name) && flags[name] !== undefined
+        );
+        if (presentAliases.length > 1) {
+          throw new UniversityFetchError(
+            "INVALID_ARGUMENT",
+            "Flags --items and --item-ids cannot be combined."
+          );
+        }
+      }
+      const found = flagValueForProperty(flags, property);
+      if (!found.present) continue;
+      const tokens = found.value.split(",").map((token) => token.trim());
+      if (tokens.some((token) => token.length === 0)) {
+        const flagLabel = found.presentNames?.[0] ?? property.replaceAll("_", "-");
+        const label = property === "kinds" ? "kinds" : "item IDs";
+        throw new UniversityFetchError(
+          "INVALID_ARGUMENT",
+          `Flag "--${flagLabel}" must be a comma-separated list of non-empty ${label}.`
+        );
+      }
+      out[property] = tokens;
       continue;
     }
     const type = schema?.type;

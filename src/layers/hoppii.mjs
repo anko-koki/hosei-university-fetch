@@ -1,8 +1,9 @@
 import { performance } from "node:perf_hooks";
 import { DedicatedBrowser } from "../browser/context.mjs";
-import { tokyoDate } from "../core/dates.mjs";
+import { parseSinceMs, parseStrictTimestampMs, tokyoDate } from "../core/dates.mjs";
 import { getAuthStatus } from "../core/keychain.mjs";
 import { UniversityFetchError } from "../core/schema.mjs";
+import { normalizeSearchText } from "../core/text.mjs";
 import {
   DEFAULT_BULLETIN_HISTORY_MAX_PAGES,
   resolveHoppiiCacheDir,
@@ -54,6 +55,39 @@ function validateMaxPages(value, fallback) {
     );
   }
   return value;
+}
+
+function validateHoppiiQuery(query) {
+  if (query === undefined) return undefined;
+  if (typeof query !== "string" || !normalizeSearchText(query)) {
+    throw new UniversityFetchError("INVALID_ARGUMENT", 'Parameter "query" must be a non-blank string.');
+  }
+  return normalizeSearchText(query);
+}
+
+function validateListLimit(value) {
+  if (value === undefined) return undefined;
+  if (!Number.isSafeInteger(value) || value < 1 || value > 500) {
+    throw new UniversityFetchError(
+      "INVALID_ARGUMENT",
+      'Parameter "limit" must be an integer between 1 and 500.'
+    );
+  }
+  return value;
+}
+
+function parseHoppiiItemDateMs(value) {
+  if (typeof value !== "string") return Number.NaN;
+  const trimmed = value.trim();
+  if (!trimmed) return Number.NaN;
+  const spaced = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?(Z|[+-]\d{2}:\d{2})?$/.exec(trimmed);
+  if (spaced) {
+    const zone = spaced[5] ?? "+09:00";
+    return parseStrictTimestampMs(
+      `${spaced[1]}T${spaced[2]}:${spaced[3]}:${spaced[4] ?? "00"}${zone}`
+    );
+  }
+  return parseStrictTimestampMs(trimmed);
 }
 
 function validateYear(value, scope, nowDate) {
@@ -214,6 +248,7 @@ async function listItems(
     port,
     headed = false,
     cacheDir, env, runtimeConfig, pythonBin,
+    unread_only, unreadOnly: unreadOnlyOption, query, limit, since,
   } = {},
   {
     launchBrowser = () => DedicatedBrowser.launch({ profileDir, port, headed, env, runtimeConfig, pythonBin }),
@@ -225,7 +260,6 @@ async function listItems(
     getAccountStatus,
   } = {}
 ) {
-  cacheDir = resolveHoppiiCacheDir(cacheDir, { env, runtimeConfig });
   const tStart = performance.now();
   if (typeof source !== "string") {
     throw new UniversityFetchError("INVALID_ARGUMENT", 'Parameter "source" must be a string.', {
@@ -244,6 +278,14 @@ async function listItems(
     });
   }
 
+  const unreadOnly = validateBoolean(
+    unreadOnlyOption !== undefined ? unreadOnlyOption : unread_only,
+    "unread_only",
+    false
+  );
+  const queryKey = validateHoppiiQuery(query);
+  const limitCount = validateListLimit(limit);
+  const sinceMs = parseSinceMs(since);
   const folder = validateMessageFolder(message_folder);
   const range = validateMessageRange(message_range);
   const scope = validateBulletinScope(bulletin_scope);
@@ -252,6 +294,7 @@ async function listItems(
   const refreshFlag = validateBoolean(refresh, "refresh", false);
   const messageMaxPages = validateMaxPages(max_pages, DEFAULT_MESSAGE_MAX_PAGES);
   const bulletinMaxPages = validateMaxPages(max_pages, DEFAULT_BULLETIN_HISTORY_MAX_PAGES);
+  cacheDir = resolveHoppiiCacheDir(cacheDir, { env, runtimeConfig });
   const { getBrowser, checkScope, getScope, getSessionEpoch, hasVerifiedSession, close } = hoppiiSession(profileDir, launchBrowser, accountIdentity, { getAccountStatus, env, runtimeConfig });
 
   const items = [];
@@ -400,16 +443,38 @@ async function listItems(
       );
     }
 
-    const messageItems = items.filter((i) => i.source === "messages");
-    const bulletinItems = items.filter((i) => i.source === "bulletin");
     const folderTracksRead = HOPPII_MESSAGE_FOLDERS[folder].tracksReadState;
+    const hasFilter = unreadOnly || queryKey !== undefined || sinceMs !== undefined || limitCount !== undefined;
+    const filtered = items.filter((item) => {
+      if (unreadOnly && item.is_read !== false) return false;
+      if (queryKey !== undefined) {
+        const fields = [
+          item.title,
+          item.sender,
+          item.sender_affiliation,
+          item.category,
+          item.body_preview,
+        ];
+        if (!fields.some((value) => normalizeSearchText(value).includes(queryKey))) return false;
+      }
+      if (sinceMs !== undefined) {
+        const rawDate = item.source === "bulletin" ? item.start_at : item.sent_date;
+        const itemMs = parseHoppiiItemDateMs(rawDate);
+        if (!Number.isFinite(itemMs) || itemMs < sinceMs) return false;
+      }
+      return true;
+    });
+    const totalCount = filtered.length;
+    const returnedItems = limitCount !== undefined ? filtered.slice(0, limitCount) : filtered;
+    const messageItems = returnedItems.filter((i) => i.source === "messages");
+    const bulletinItems = returnedItems.filter((i) => i.source === "bulletin");
 
     return {
       ok: true,
       source,
       fetched_at: new Date(now()).toISOString(),
       counts: {
-        total: items.length,
+        total: returnedItems.length,
         messages: messageItems.length,
         bulletin: bulletinItems.length,
         unread_messages: folderTracksRead ? messageItems.filter((i) => i.is_read === false).length : 0,
@@ -418,7 +483,8 @@ async function listItems(
         unknown_read_bulletin: bulletinItems.filter((i) => i.is_read === null).length,
       },
       coverage,
-      items,
+      ...(hasFilter ? { total_count: totalCount, truncated: returnedItems.length < totalCount } : {}),
+      items: returnedItems,
       timings_ms: {
         total_ms: Math.round(performance.now() - tStart),
       },

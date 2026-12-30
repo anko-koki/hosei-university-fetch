@@ -1,4 +1,6 @@
 import { publicResult, redactText } from "../core/redact.mjs";
+import { parseSinceMs } from "../core/dates.mjs";
+import { normalizeSearchText } from "../core/text.mjs";
 import { sanitizeHoppiiValue } from "../sources/hoppii.mjs";
 import readline from "node:readline";
 import { NEWS_FACULTIES } from "../layers/faculty-news-faculties.mjs";
@@ -35,8 +37,18 @@ import {
   listHoppiiItems,
   getHoppiiItem,
   UniversityFetchError,
+  KIND_HINTS,
   RESOLVED_TYPES,
 } from "../index.mjs";
+
+const COURSE_UPDATE_KINDS = Object.freeze([
+  "added",
+  "renamed",
+  "became_available",
+  "became_unavailable",
+  "removed",
+]);
+const ITEM_ID_REF_PATTERN = /^(wc|md|site):[^:/?#\s]+:[a-f0-9]{12}$/;
 
 export const MCP_SERVER_INFO = Object.freeze({
   name: "university-fetch",
@@ -180,19 +192,27 @@ const crossReadTools = [
     }, ["query"], false),
   {
     name: "get_course_updates",
-    description: "List course items and return change candidates against the previous successful listing. Updates the local baseline on success. Does not resolve or download materials.",
+    description: "List course items and return change candidates against the previous successful listing. Updates the local baseline on success; no_commit: true compares against the existing snapshot without writing or updating snapshots. Does not resolve or download materials.",
     inputSchema: {
       type: "object",
       properties: {
         source: dueProperties.source,
         course: { type: "string", minLength: 1, description: "Exact course code or name after normalization. Omit to scan all courses." },
+        no_commit: { type: "boolean", default: false, description: "Compare with the existing snapshot read-only without calling commit or creating/updating snapshot files." },
+        unfetched_only: { type: "boolean", default: false, description: "Return only candidates whose already_fetched is false." },
+        kinds: {
+          type: "array",
+          items: { type: "string", minLength: 1, enum: COURSE_UPDATE_KINDS },
+          minItems: 1,
+          description: "Only return candidates whose kind is in this list (added, renamed, became_available, became_unavailable, removed).",
+        },
       },
       additionalProperties: false,
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
   readOnlyTool("list_hoppii_items",
-    "Enumerate Hoppii portal messages and/or Web bulletin board notices without opening details or changing unread state. Bulletin items include body previews. Use each item's detail_args with get_hoppii_item.",
+    "Enumerate Hoppii portal messages and/or Web bulletin board notices without opening details or changing unread state. Bulletin items include body previews. Supports optional unread_only, query, limit (1-500), and since filters without marking items read. Use each item's detail_args with get_hoppii_item.",
     {
       source: {
         type: "string",
@@ -234,6 +254,27 @@ const crossReadTools = [
         type: "boolean",
         default: false,
         description: "Bypass the local 5-minute 0600 cache and fetch fresh data from Hoppii.",
+      },
+      unread_only: {
+        type: "boolean",
+        default: false,
+        description: "Only return items with is_read === false (excludes read and unknown read state).",
+      },
+      query: {
+        type: "string",
+        minLength: 1,
+        description: "Case/width-insensitive partial match over title, sender, sender_affiliation, category, or body_preview.",
+      },
+      limit: {
+        type: "integer",
+        minimum: 1,
+        maximum: 500,
+        description: "Limit returned items to the first N after filtering (1-500); total_count and truncated describe the pre-limit matches.",
+      },
+      since: {
+        type: "string",
+        minLength: 1,
+        description: "Only return items dated at or after this strict YYYY-MM-DD (Asia/Tokyo midnight) or ISO-8601 timestamp with timezone (messages: sent_date, bulletin: start_at).",
       },
     }),
   {
@@ -332,7 +373,7 @@ export const MCP_TOOLS = Object.freeze([
   {
     name: "list_items",
     description:
-      "Enumerate all items in a single WebClass, CIS Moodle, or public site course with stable item_ids and already_fetched status (read-only, headless).",
+      "Enumerate all items in a single WebClass, CIS Moodle, or public site course with stable item_ids and already_fetched status (read-only, headless). Supports optional unfetched_only, kinds, and query filters.",
     inputSchema: {
       type: "object",
       properties: {
@@ -345,6 +386,22 @@ export const MCP_TOOLS = Object.freeze([
           type: "string",
           minLength: 1,
           description: "Course code (e.g. C0101), course name, or course URL.",
+        },
+        unfetched_only: {
+          type: "boolean",
+          default: false,
+          description: "Return only items with already_fetched === false.",
+        },
+        kinds: {
+          type: "array",
+          items: { type: "string", minLength: 1, enum: KIND_HINTS },
+          minItems: 1,
+          description: "Return only items whose kind_hint is in this list.",
+        },
+        query: {
+          type: "string",
+          minLength: 1,
+          description: "Case/width-insensitive partial match over item title or section.",
         },
       },
       required: ["source", "course"],
@@ -405,7 +462,7 @@ export const MCP_TOOLS = Object.freeze([
   {
     name: "fetch_items",
     description:
-      "Download verified artifacts from resolve_items output into course-mapped folders and record them idempotently in manifest.json. Unmapped courses fail with UNMAPPED_COURSE; already-fetched items return skipped_duplicate.",
+      "Download verified artifacts from resolve_items output or item_ids (live re-resolved) into course-mapped folders and record them idempotently in manifest.json. Provide exactly one of resolved_items or item_ids. dry_run: true does not download material files, create course folders or temporary staging directories, or update manifest.json/.pending (live LMS re-resolution uses the dedicated browser session just like resolve_items). Unmapped courses fail with UNMAPPED_COURSE; already-fetched items return skipped_duplicate.",
     inputSchema: {
       type: "object",
       properties: {
@@ -450,6 +507,21 @@ export const MCP_TOOLS = Object.freeze([
           ],
           description: "Pass item_id references or resolve_items output. Artifacts are resolved again by the server.",
         },
+        item_ids: {
+          type: "array",
+          items: {
+            type: "string",
+            minLength: 1,
+            pattern: "^(wc|md|site):[^:/?#\\s]+:[a-f0-9]{12}$",
+          },
+          minItems: 1,
+          description: "Item IDs to fetch (live re-resolved by the server). Duplicates are removed keeping the first occurrence. Exclusive with resolved_items.",
+        },
+        dry_run: {
+          type: "boolean",
+          default: false,
+          description: "Plan the fetch and report would_fetch results without downloading material files, creating course folders or temporary staging directories, replaying pending journals, or updating manifest.json/.pending (live LMS re-resolution uses the dedicated browser session just like resolve_items).",
+        },
         actor: {
           type: "string",
           default: "mcp",
@@ -473,7 +545,7 @@ export const MCP_TOOLS = Object.freeze([
           description: "Bounded parallel download concurrency (1-6).",
         },
       },
-      required: ["resolved_items"],
+      oneOf: [{ required: ["resolved_items"] }, { required: ["item_ids"] }],
       additionalProperties: false,
     },
     annotations: {
@@ -597,6 +669,76 @@ export function parseMcpConcurrency(value) {
   return value;
 }
 
+function validateBooleanArgument(value, name) {
+  if (value !== undefined && typeof value !== "boolean") {
+    throw new UniversityFetchError("INVALID_ARGUMENT", `Parameter "${name}" must be a boolean.`);
+  }
+  return value;
+}
+
+function normalizeKindsArgument(kinds, allowed, name = "kinds") {
+  if (kinds === undefined) return undefined;
+  if (!Array.isArray(kinds) || kinds.length === 0) {
+    throw new UniversityFetchError(
+      "INVALID_ARGUMENT",
+      `Parameter "${name}" must be a non-empty array of allowed kinds: ${allowed.join(", ")}.`
+    );
+  }
+  const normalized = new Set();
+  for (const raw of kinds) {
+    if (typeof raw !== "string") {
+      throw new UniversityFetchError("INVALID_ARGUMENT", `Parameter "${name}" must contain string values.`);
+    }
+    const value = raw.trim().toLowerCase();
+    if (!allowed.includes(value)) {
+      throw new UniversityFetchError(
+        "INVALID_ARGUMENT",
+        `Unknown kind "${raw}" in parameter "${name}". Allowed kinds: ${allowed.join(", ")}.`
+      );
+    }
+    normalized.add(value);
+  }
+  return normalized;
+}
+
+function validateQueryArgument(query) {
+  if (query === undefined) return;
+  if (typeof query !== "string" || !normalizeSearchText(query)) {
+    throw new UniversityFetchError("INVALID_ARGUMENT", 'Parameter "query" must be a non-blank string.');
+  }
+}
+
+function validateListLimitArgument(limit) {
+  if (limit === undefined) return;
+  if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > 500) {
+    throw new UniversityFetchError("INVALID_ARGUMENT", 'Parameter "limit" must be an integer between 1 and 500.');
+  }
+}
+
+function normalizeItemIdsArgument(itemIds) {
+  if (!Array.isArray(itemIds) || itemIds.length === 0) {
+    throw new UniversityFetchError(
+      "INVALID_ARGUMENT",
+      'Parameter "item_ids" must be a non-empty array of item IDs.'
+    );
+  }
+  const seen = new Set();
+  const normalized = [];
+  for (const raw of itemIds) {
+    if (typeof raw !== "string" || !ITEM_ID_REF_PATTERN.test(raw)) {
+      throw new UniversityFetchError(
+        "INVALID_ARGUMENT",
+        'Parameter "item_ids" must contain item IDs matching "^(wc|md|site):[^:/?#\\s]+:[a-f0-9]{12}$".'
+      );
+    }
+    if (!seen.has(raw)) {
+      seen.add(raw);
+      normalized.push(raw);
+    }
+  }
+  return normalized;
+}
+
 export function formatToolErrorPayload(err) {
   if (err instanceof UniversityFetchError) {
     try {
@@ -714,13 +856,19 @@ export async function executeValidatedMcpTool(
       break;
     }
     case "list_items": {
-      result = await impl({
+      validateBooleanArgument(args.unfetched_only, "unfetched_only");
+      normalizeKindsArgument(args.kinds, KIND_HINTS);
+      validateQueryArgument(args.query);
+      const listOptions = {
         ...baseContext,
         ...pick(["manifestPath", "profileDir", "port"]),
         source: args.source,
         course: args.course,
-        ...headedContext,
-      });
+      };
+      if (args.unfetched_only !== undefined) listOptions.unfetched_only = args.unfetched_only;
+      if (args.kinds !== undefined) listOptions.kinds = args.kinds;
+      if (args.query !== undefined) listOptions.query = args.query;
+      result = await impl({ ...listOptions, ...headedContext });
       break;
     }
     case "resolve_items": {
@@ -751,7 +899,21 @@ export async function executeValidatedMcpTool(
     }
     case "fetch_items": {
       const resolvedItems = args.resolved_items;
-      if (!skipShapeValidation) {
+      const hasResolved = resolvedItems !== undefined;
+      const hasItemIds = args.item_ids !== undefined;
+      if (hasResolved && hasItemIds) {
+        throw new UniversityFetchError(
+          "INVALID_ARGUMENT",
+          'Specify exactly one of "resolved_items" or "item_ids", not both.'
+        );
+      }
+      if (!hasResolved && !hasItemIds) {
+        throw new UniversityFetchError(
+          "INVALID_ARGUMENT",
+          'Provide exactly one of "resolved_items" or "item_ids".'
+        );
+      }
+      if (hasResolved && !skipShapeValidation) {
         const isArrayInput = Array.isArray(resolvedItems) && resolvedItems.length > 0;
         const isEnvelopeInput =
           isPlainObject(resolvedItems) &&
@@ -764,6 +926,8 @@ export async function executeValidatedMcpTool(
           );
         }
       }
+      const normalizedItemIds = hasItemIds ? normalizeItemIdsArgument(args.item_ids) : undefined;
+      validateBooleanArgument(args.dry_run, "dry_run");
       if (args.actor !== undefined && (typeof args.actor !== "string" || !args.actor.trim())) {
         throw new UniversityFetchError(
           "INVALID_ARGUMENT",
@@ -783,16 +947,19 @@ export async function executeValidatedMcpTool(
         );
       }
       const concurrency = parseMcpConcurrency(args.concurrency);
-      result = await impl({
+      const fetchOptions = {
         ...baseContext,
         ...pick(["manifestPath", "destRoot", "profileDir", "port"]),
-        resolvedItems,
+        ...(hasResolved ? { resolvedItems } : {}),
+        ...(hasItemIds ? { itemIds: normalizedItemIds } : {}),
+        ...(args.dry_run !== undefined ? { dryRun: args.dry_run } : {}),
         actor: args.actor ? args.actor.trim() : defaultActor,
         includeBundles: Boolean(args.include_bundles),
         force: Boolean(args.force),
         concurrency,
         ...headedContext,
-      });
+      };
+      result = await impl(fetchOptions);
       break;
     }
     case "get_due_items": {
@@ -867,16 +1034,30 @@ export async function executeValidatedMcpTool(
       break;
     }
     case "get_course_updates": {
+      validateBooleanArgument(args.no_commit, "no_commit");
+      validateBooleanArgument(args.unfetched_only, "unfetched_only");
+      normalizeKindsArgument(args.kinds, COURSE_UPDATE_KINDS);
+      const updateArgs = {};
+      for (const [key, value] of Object.entries(args)) {
+        if (value !== undefined) updateArgs[key] = value;
+      }
       result = await impl({
         ...baseContext,
         ...pick(["manifestPath", "profileDir", "port"]),
-        ...args,
+        ...updateArgs,
         ...headedContext,
       });
       break;
     }
     case "list_hoppii_items": {
-      const hoppiiArgs = { ...args };
+      validateBooleanArgument(args.unread_only, "unread_only");
+      validateQueryArgument(args.query);
+      validateListLimitArgument(args.limit);
+      if (args.since !== undefined) parseSinceMs(args.since);
+      const hoppiiArgs = {};
+      for (const [key, value] of Object.entries(args)) {
+        if (value !== undefined) hoppiiArgs[key] = value;
+      }
       if (hoppiiArgs.source === undefined) hoppiiArgs.source = "all";
       if (hoppiiArgs.refresh === undefined) hoppiiArgs.refresh = false;
       result = await impl({

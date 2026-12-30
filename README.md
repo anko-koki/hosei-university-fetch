@@ -277,7 +277,28 @@ university-fetch resolve-items --source webclass --course S0001 --items wc:S0001
 university-fetch browser-stop --pretty
 ```
 
-`resolve-items` と `fetch-items` は並列数を制御する `--concurrency <1..6>`（既定 4）と、MCP 形式の JSON をファイルまたは標準入力から渡す `--args-file <path|->` も受け付けます。`fetch-items` は従来どおり `--input <path|->` も使用できます。
+`resolve-items` と `fetch-items` は並列数を制御する `--concurrency <1..6>`（既定 4）と、MCP 形式の JSON をファイルまたは標準入力から渡す `--args-file <path|->` も受け付けます。`fetch-items` は従来どおり `--input <path|->` も使用できます。また、`resolve-items` を通さず `--items <id1,id2,...>`（別名 `--item-ids`）で item_id を直接指定してライブ再解決・取得することも、`--dry-run` で教材ファイルのダウンロード・コースフォルダ/一時ステージ作成・`manifest.json`/`.pending` の更新を行わずに予定だけを確認することもできます（LMS のライブ再解決には `resolve-items` と同様に専用ブラウザセッションを使用します）。`--items` と `--input` / `--args-file` 内の `resolved_items` は同時指定できません（`--args-file` 内の `item_ids` は明示フラグで上書き可能です）。
+
+### 優先度高オプション（絞り込み・安全確認）
+
+```bash
+# 未取得の項目だけを種別・キーワードで絞り込む
+university-fetch list-items --source webclass --course C0101 --unfetched-only --kinds file,quiz --query "第1回" --pretty
+
+# スナップショットを書き換えずに差分だけ確認する
+university-fetch get-course-updates --source webclass --course C0101 --no-commit --unfetched-only --kinds added,renamed --pretty
+
+# Hoppii の未読項目を条件付きで確認する
+university-fetch list-hoppii-items --source all --unread-only --query "事務" --limit 20 --since 2026-12-01 --pretty
+
+# 教材ファイルのダウンロード等を行わず、ダウンロード予定だけを確認する（LMS のライブ再解決には専用ブラウザセッションを使用）
+university-fetch fetch-items --items wc:C0101:0123456789ab --dry-run --pretty
+```
+
+- `list-items`: `unfetched_only` / `--unfetched-only`、`kinds` / `--kinds <csv>`（`file` など）、`query` / `--query <text>` で絞り込み、指定時は `total_items` を返します。
+- `get-course-updates`: `no_commit` / `--no-commit` でスナップショットを書き換えずに比較（`committed: false`、基準未作成は `baseline_missing`）、`unfetched_only` / `--unfetched-only` と `kinds` / `--kinds <csv>`（`added`・`renamed`・`became_available`・`became_unavailable`・`removed`）で候補を絞り込み、指定時は `total_candidates` を返します。
+- `list-hoppii-items`: `unread_only` / `--unread-only`、`query` / `--query <text>`、`limit` / `--limit <1..500>`、`since` / `--since <YYYY-MM-DD|ISO-8601>` に対応し、指定時は `total_count` と `truncated` を返します（既読化・キャッシュ汚染はありません）。
+- `fetch-items`: `item_ids` / `--items`（別名 `--item-ids`）と `dry_run` / `--dry-run` に対応します。`dry_run: true` は教材ファイルのダウンロード・コースフォルダ/一時ステージ作成・`manifest.json`/`.pending` の更新を行わず（LMS のライブ再解決には `resolve_items` と同様に専用ブラウザセッションを使用する）、`.pending` ジャーナルを再生せずに `would_fetch` と `summary.would_fetch` を返します。
 
 ## 締切・時間割・タスク差分
 

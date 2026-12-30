@@ -584,23 +584,32 @@ test("README freshness: no stale tool counts / MCP-only claims and every bash bl
   }
 });
 
-test("P5R5-F10: README pipes resolve-items into fetch-items --input - without predictable /tmp JSON files", () => {
+test("P5R5-F10: README pipes resolve-items into fetch-items --input - without predictable /tmp JSON files, while allowing --items examples", () => {
   const blocks = extractFencedCodeBlocks(readmeText, "bash");
   const fetchBlocks = blocks.filter((block) =>
     block.code.includes("university-fetch fetch-items")
   );
   assert.ok(fetchBlocks.length > 0, "README must contain a fetch-items example");
   for (const block of fetchBlocks) {
-    assert.match(
-      block.code,
-      /^university-fetch resolve-items\b[^\n]*\\\n\s*\|\s*university-fetch fetch-items --input -(?=\s|$)/m,
-      `README fetch-items example must pipe resolve-items into fetch-items --input - (block at line ${block.startLine})`
-    );
-    assert.doesNotMatch(
-      block.code,
-      /fetch-items\b[^\n]*--input\s+(?!-)\S+/,
-      `README fetch-items example must read stdin instead of a file path (block at line ${block.startLine})`
-    );
+    const usesInput = /university-fetch fetch-items\b[^\n]*--input\b/.test(block.code);
+    const usesItemIds = /university-fetch fetch-items\b[^\n]*--(?:items|item-ids)\b/.test(block.code);
+    if (usesInput) {
+      assert.match(
+        block.code,
+        /^university-fetch resolve-items\b[^\n]*\\\n\s*\|\s*university-fetch fetch-items --input -(?=\s|$)/m,
+        `README fetch-items --input example must pipe resolve-items into fetch-items --input - (block at line ${block.startLine})`
+      );
+      assert.doesNotMatch(
+        block.code,
+        /fetch-items\b[^\n]*--input\s+(?!-)\S+/,
+        `README fetch-items example must read stdin instead of a file path (block at line ${block.startLine})`
+      );
+    } else {
+      assert.ok(
+        usesItemIds,
+        `README fetch-items example must use --items/--item-ids or the --input - pipe contract (block at line ${block.startLine})`
+      );
+    }
   }
   assert.doesNotMatch(
     readmeText,

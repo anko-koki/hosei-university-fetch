@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { loadCourseFolderConfig, matchesCourseCode } from "../core/config.mjs";
-import { isDate } from "../core/dates.mjs";
+import { parseSinceMs, parseStrictTimestampMs } from "../core/dates.mjs";
 import { loadLedger } from "../core/ledger.mjs";
 import { SOURCES, UniversityFetchError } from "../core/schema.mjs";
 import { normalizeSearchText } from "../core/text.mjs";
@@ -9,10 +9,6 @@ import { normalizeSearchText } from "../core/text.mjs";
 const MAX_LIMIT = 500;
 const MAX_EXTENSION_LENGTH = 32;
 const EXTENSION_PATTERN = /^[a-z0-9][a-z0-9_+-]*(?:\.[a-z0-9][a-z0-9_+-]*)*$/;
-const SINCE_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
-const SINCE_ISO_PATTERN =
-  /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|[+-]\d{2}:\d{2})$/;
-
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -70,49 +66,6 @@ function validateExtensions(extensions) {
     );
   }
   return new Set(extensions.map(normalizeExtension));
-}
-
-function invalidSinceError() {
-  return new UniversityFetchError(
-    "INVALID_ARGUMENT",
-    'Parameter "since" must be a valid YYYY-MM-DD date or ISO-8601 timestamp with timezone.'
-  );
-}
-
-function parseStrictTimestampMs(raw) {
-  if (typeof raw !== "string") return Number.NaN;
-  const trimmed = raw.trim();
-  if (!trimmed) return Number.NaN;
-  if (SINCE_DATE_PATTERN.test(trimmed)) {
-    if (!isDate(trimmed)) return Number.NaN;
-    const ms = Date.parse(`${trimmed}T00:00:00+09:00`);
-    return Number.isFinite(ms) ? ms : Number.NaN;
-  }
-  const match = SINCE_ISO_PATTERN.exec(trimmed);
-  if (!match) return Number.NaN;
-  const [, datePart, hourText, minuteText, secondText = "00", , zone] = match;
-  if (!isDate(datePart)) return Number.NaN;
-  const hour = Number(hourText);
-  const minute = Number(minuteText);
-  const second = Number(secondText);
-  if (hour > 23 || minute > 59 || second > 59) return Number.NaN;
-  if (zone !== "Z") {
-    const offsetHour = Number(zone.slice(1, 3));
-    const offsetMinute = Number(zone.slice(4, 6));
-    if (offsetHour > 14 || offsetMinute > 59 || (offsetHour === 14 && offsetMinute !== 0)) {
-      return Number.NaN;
-    }
-  }
-  const ms = Date.parse(trimmed);
-  return Number.isFinite(ms) ? ms : Number.NaN;
-}
-
-function parseSinceMs(since) {
-  if (since === undefined) return undefined;
-  if (typeof since !== "string") throw invalidSinceError();
-  const ms = parseStrictTimestampMs(since);
-  if (!Number.isFinite(ms)) throw invalidSinceError();
-  return ms;
 }
 
 function validateCheckExists(checkExists) {

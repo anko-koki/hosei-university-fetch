@@ -214,6 +214,7 @@ async function downloadWithBrowserRequest(requestContext, url, { source, config 
  */
 export async function fetchItems({
   resolvedItems = [],
+  resolved_items,
   manifestPath,
   courseMapPath,
   courseSitesPath,
@@ -226,19 +227,26 @@ export async function fetchItems({
   port,
   headed = false,
   downloader = null,
+  dry_run, dryRun,
   env, runtimeConfig, vpnMode, probe, vpnFallback = withMoodleVpnFallback, pythonBin,
 } = {}) {
+  const dryRunFlag = dryRun !== undefined ? dryRun : dry_run;
+  if (dryRunFlag !== undefined && typeof dryRunFlag !== "boolean") {
+    throw new UniversityFetchError("INVALID_ARGUMENT", 'Parameter "dry_run" must be a boolean.');
+  }
+  const isDryRun = dryRunFlag === true;
   const tStart = performance.now();
-  const itemsList = Array.isArray(resolvedItems)
-    ? resolvedItems
-    : Array.isArray(resolvedItems?.resolved)
-      ? resolvedItems.resolved
+  const resolvedInput = resolved_items !== undefined ? resolved_items : resolvedItems;
+  const itemsList = Array.isArray(resolvedInput)
+    ? resolvedInput
+    : Array.isArray(resolvedInput?.resolved)
+      ? resolvedInput.resolved
       : null;
 
   if (!itemsList || itemsList.length === 0) {
     throw new UniversityFetchError(
       "INVALID_ARGUMENT",
-      "Provide a non-empty resolvedItems array (or resolve_items output object)."
+      'Provide a non-empty "resolved_items" (resolvedItems) array or resolve_items output object.'
     );
   }
 
@@ -268,15 +276,25 @@ export async function fetchItems({
   if (ledger.warning) throw new UniversityFetchError("LEDGER_READ_ERROR", "Manifest could not be safely read");
   assertLedgerBaseDirMatches(ledger, effectiveBaseDir, { configPath: courseConfig.path });
 
-  if (fs.existsSync(ledger.path + ".pending")) {
+  const pendingExists = fs.existsSync(ledger.path + ".pending");
+  if (pendingExists) {
     assertPendingJournalBaseDirMatches(ledger.path, effectiveBaseDir, { configPath: courseConfig.path });
-    saveLedger(ledger, { root: effectiveBaseDir }, config);
-    ledger = loadLedger(ledger.path, { env });
-    if (ledger.warning) throw new UniversityFetchError("LEDGER_READ_ERROR", "Manifest could not be safely read");
-    assertLedgerBaseDirMatches(ledger, effectiveBaseDir, { configPath: courseConfig.path });
+    if (!isDryRun) {
+      saveLedger(ledger, { root: effectiveBaseDir }, config);
+      ledger = loadLedger(ledger.path, { env });
+      if (ledger.warning) throw new UniversityFetchError("LEDGER_READ_ERROR", "Manifest could not be safely read");
+      assertLedgerBaseDirMatches(ledger, effectiveBaseDir, { configPath: courseConfig.path });
+    }
   }
   const warnings = ledger.warning ? [ledger.warning] : [];
-  const stage = fs.mkdtempSync(path.join(os.tmpdir(), "uf-fetch-"));
+  if (isDryRun && pendingExists) {
+    warnings.push({
+      code: "PENDING_JOURNAL_PRESENT_DRY_RUN",
+      message:
+        "An uncommitted pending journal exists on disk; duplicate detection may change after recovery. Dry run did not replay or modify it.",
+    });
+  }
+  const stage = isDryRun ? null : fs.mkdtempSync(path.join(os.tmpdir(), "uf-fetch-"));
   const audit = operationAudit();
   let browser = null;
   let browserConnectMs = 0;
@@ -307,6 +325,7 @@ export async function fetchItems({
     results.some((r) => r && (r.status === "success" || r.status === "skipped_duplicate"));
   const buildResponse = ({ ok, partial } = {}) => {
     const summary = {
+      ...(isDryRun ? { would_fetch: results.filter((r) => r?.status === "would_fetch").length } : {}),
       success: results.filter((r) => r?.status === "success").length,
       skipped_duplicate: results.filter((r) => r?.status === "skipped_duplicate").length,
       failed: results.filter((r) => r?.status === "failed").length,
@@ -314,6 +333,7 @@ export async function fetchItems({
     return {
       ok: ok ?? summary.failed !== results.length,
       partial: partial ?? (summary.failed > 0 && summary.failed < results.length),
+      ...(isDryRun ? { dry_run: true } : {}),
       safety_audit: audit,
       manifest_path: ledger.path,
       summary,
@@ -491,6 +511,32 @@ export async function fetchItems({
 
       if (!force && (metadataOnly || downloadableArtifacts.length) && isAlreadyFetched(ledger, itemId)) {
         const existing = ledger.entries[itemId];
+        const dryRunUnprobed = isDryRun &&
+          downloadableArtifacts.some((art) => art.dry_run_unprobed === true);
+        const existingArtifactsInDest = Array.isArray(existing.artifacts) &&
+          existing.artifacts.length > 0 &&
+          existing.artifacts.every((art) =>
+            typeof art?.path === "string" && sameDir(path.dirname(art.path), effectiveDestDir));
+        if (dryRunUnprobed && areRecordedArtifactsPresent(existing) && existingArtifactsInDest) {
+          warnings.push({
+            code: "DRY_RUN_PROBE_SKIPPED",
+            item_id: itemId,
+            message: "Server did not support HEAD during dry_run; remote filename changes could not be verified, treating existing local files as up to date.",
+          });
+          results[idx] = {
+            item_id: itemId,
+            title: item.title || existing.title || "",
+            resolved_type: item.resolved_type || existing.resolved_type || "",
+            status: "skipped_duplicate",
+            dest_dir: folderInfo.dest_dir,
+            artifacts: existing.artifacts || [],
+            fetched_at: existing.fetched_at,
+            ...(item.metadata?.dry_run_probe_skipped
+              ? { dry_run_probe_skipped: item.metadata.dry_run_probe_skipped }
+              : {}),
+          };
+          continue;
+        }
         if (coversArtifacts(existing, downloadableArtifacts, effectiveDestDir)) {
           results[idx] = {
             item_id: itemId,
@@ -508,6 +554,21 @@ export async function fetchItems({
           item_id: itemId,
           message: `Recorded files for "${itemId}" no longer cover the resolved artifacts. Re-fetching.`,
         });
+      }
+
+      if (metadataOnly && isDryRun) {
+        results[idx] = {
+          item_id: itemId,
+          title: item.title || "",
+          resolved_type: item.resolved_type,
+          status: "would_fetch",
+          dest_dir: folderInfo.dest_dir,
+          planned_artifacts: [],
+          requires_human: Boolean(item.requires_human),
+          notes: item.notes || "Metadata recorded; no file download performed.",
+          ...(item.metadata ? { metadata: item.metadata } : {}),
+        };
+        continue;
       }
 
       if (metadataOnly) {
@@ -551,8 +612,64 @@ export async function fetchItems({
         continue;
       }
 
+      if (isDryRun) {
+        const webClassAssessmentInfo = item.source === "webclass" &&
+          (item.resolved_type === "assignment_info" || item.resolved_type === "quiz_info");
+        let missingInline = null;
+        for (const art of downloadableArtifacts) {
+          const requiresInline = art.kind === "info" || webClassAssessmentInfo;
+          const mode = typeof art.inline_content === "string" ? "inline" :
+            requiresInline ? "missing_inline" : "url";
+          if (mode === "missing_inline") {
+            missingInline = art;
+            break;
+          }
+        }
+        if (missingInline) {
+          results[idx] = {
+            item_id: itemId,
+            title: item.title || "",
+            resolved_type: item.resolved_type || "",
+            status: "failed",
+            reason: "MISSING_INLINE_CONTENT",
+            message: `Artifact "${missingInline.name}" requires string inline_content. Re-run resolve_items and pass its full artifact unchanged.`,
+            artifact: missingInline.name,
+          };
+          continue;
+        }
+        results[idx] = {
+          item_id: itemId,
+          title: item.title || "",
+          resolved_type: item.resolved_type || "",
+          status: "would_fetch",
+          dest_dir: folderInfo.dest_dir,
+          planned_artifacts: downloadableArtifacts.map((art) => {
+            const sanitized = sanitizeFilename(art.name);
+            return {
+              name: art.name,
+              sanitized_name: sanitized,
+              planned_path: path.join(folderInfo.dest_dir, sanitized),
+              mime_hint: art.mime_hint || "",
+              size: typeof art.size === "number" && Number.isFinite(art.size) ? art.size : null,
+              optional_bundle: Boolean(art.optional_bundle),
+              ...(art.kind ? { kind: art.kind } : {}),
+              ...(art.extract ? { extract: true } : {}),
+              ...(art.dry_run_unprobed ? { dry_run_unprobed: true } : {}),
+            };
+          }),
+          requires_human: Boolean(item.requires_human),
+          notes: item.notes || "",
+          ...(item.metadata?.dry_run_probe_skipped
+            ? { dry_run_probe_skipped: item.metadata.dry_run_probe_skipped }
+            : {}),
+        };
+        continue;
+      }
+
       workQueue.push({ idx, item, itemId, folderInfo, downloadableArtifacts });
     }
+
+    if (isDryRun) return buildResponse();
 
     // Classify each artifact before any network or VPN setup.
     const flatTasks = [];
@@ -780,7 +897,7 @@ export async function fetchItems({
 
     return buildResponse();
   } finally {
-    fs.rmSync(stage, { recursive: true, force: true });
+    if (stage) fs.rmSync(stage, { recursive: true, force: true });
     if (browser) {
       try {
         await browser.close();

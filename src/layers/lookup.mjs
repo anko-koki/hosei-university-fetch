@@ -7,26 +7,84 @@ import { fetchItems as fetchLive } from "./fetch.mjs";
 
 export { resolveLive as resolveItems };
 
+const ITEM_ID_REF_PATTERN = /^(wc|md|site):[^:/?#\s]+:[a-f0-9]{12}$/;
+
 // A CLI file or MCP caller can supply references, never network destinations or bytes.
 export async function fetchItems({
-  resolvedItems, manifestPath, profileDir, port, headed, concurrency, courseMapPath, courseSitesPath,
+  resolvedItems, resolved_items, item_ids, itemIds, dry_run, dryRun,
+  manifestPath, profileDir, port, headed, concurrency, courseMapPath, courseSitesPath,
   destRoot, actor, includeBundles, force, env, runtimeConfig, vpnMode, probe, vpnFallback, pythonBin,
 } = {}) {
-  const options = { env, runtimeConfig, vpnMode, probe, vpnFallback, manifestPath, profileDir, port, headed, concurrency, courseMapPath, courseSitesPath, pythonBin };
-  const isEnvelope = Boolean(resolvedItems && !Array.isArray(resolvedItems) && typeof resolvedItems === "object");
-  const upstreamWarnings = isEnvelope && Array.isArray(resolvedItems.warnings)
-    ? resolvedItems.warnings
-    : [];
-  const upstreamPartial = isEnvelope && resolvedItems.partial === true;
-  if (isEnvelope && resolvedItems.ok === false) {
+  const dryRunFlag = dryRun !== undefined ? dryRun : dry_run;
+  if (dryRunFlag !== undefined && typeof dryRunFlag !== "boolean") {
+    throw new UniversityFetchError("INVALID_ARGUMENT", 'Parameter "dry_run" must be a boolean.');
+  }
+  const resolvedInput = resolvedItems !== undefined ? resolvedItems : resolved_items;
+  const itemIdList = itemIds !== undefined ? itemIds : item_ids;
+  const hasResolved = resolvedInput !== undefined;
+  const hasItemIds = itemIdList !== undefined;
+  if (hasResolved && hasItemIds) {
     throw new UniversityFetchError(
-      "UPSTREAM_RESOLVE_FAILED",
-      "Upstream resolve_items output reported failure (ok: false).",
-      { warnings: upstreamWarnings }
+      "INVALID_ARGUMENT",
+      'Specify exactly one of "resolved_items" or "item_ids", not both.'
     );
   }
-  const refs = isEnvelope ? resolvedItems.resolved : resolvedItems;
-  if (!Array.isArray(refs) || !refs.length) throw new UniversityFetchError("INVALID_ARGUMENT", "Provide item references.");
+  if (!hasResolved && !hasItemIds) {
+    throw new UniversityFetchError(
+      "INVALID_ARGUMENT",
+      'Provide exactly one of "resolved_items" or "item_ids".'
+    );
+  }
+  let normalizedItemIds;
+  if (hasItemIds) {
+    if (!Array.isArray(itemIdList) || itemIdList.length === 0) {
+      throw new UniversityFetchError(
+        "INVALID_ARGUMENT",
+        'Parameter "item_ids" must be a non-empty array of item IDs.'
+      );
+    }
+    const seen = new Set();
+    normalizedItemIds = [];
+    for (const raw of itemIdList) {
+      if (typeof raw !== "string" || !ITEM_ID_REF_PATTERN.test(raw)) {
+        throw new UniversityFetchError(
+          "INVALID_ARGUMENT",
+          'Parameter "item_ids" must contain item IDs matching "^(wc|md|site):[^:/?#\\s]+:[a-f0-9]{12}$".'
+        );
+      }
+      if (!seen.has(raw)) {
+        seen.add(raw);
+        normalizedItemIds.push(raw);
+      }
+    }
+  }
+  const options = { env, runtimeConfig, vpnMode, probe, vpnFallback, manifestPath, profileDir, port, headed, concurrency, courseMapPath, courseSitesPath, pythonBin };
+  let upstreamWarnings = [];
+  let upstreamPartial = false;
+  let refs;
+  if (hasResolved) {
+    const isEnvelope = Boolean(resolvedInput && !Array.isArray(resolvedInput) && typeof resolvedInput === "object");
+    upstreamWarnings = isEnvelope && Array.isArray(resolvedInput.warnings)
+      ? resolvedInput.warnings
+      : [];
+    upstreamPartial = isEnvelope && resolvedInput.partial === true;
+    if (isEnvelope && resolvedInput.ok === false) {
+      throw new UniversityFetchError(
+        "UPSTREAM_RESOLVE_FAILED",
+        "Upstream resolve_items output reported failure (ok: false).",
+        { warnings: upstreamWarnings }
+      );
+    }
+    refs = isEnvelope ? resolvedInput.resolved : resolvedInput;
+  } else {
+    refs = normalizedItemIds.map((item_id) => ({ item_id }));
+  }
+  if (!Array.isArray(refs) || !refs.length) {
+    throw new UniversityFetchError(
+      "INVALID_ARGUMENT",
+      'Provide item references via "resolved_items" or "item_ids".'
+    );
+  }
   const groups = new Map();
   for (const ref of refs) {
     const parts = /^(wc|md|site):([^:/?#\s]+):[a-f0-9]{12}$/.exec(ref?.item_id);
@@ -50,8 +108,9 @@ export async function fetchItems({
   const items = new Map();
   const warnings = [];
   let internalPartial = false;
+  const resolveDryRun = Boolean(dryRunFlag);
   for (const group of groups.values()) {
-    const report = await resolveLive({ ...options, ...group, all: false, itemIds: [...group.itemIds] });
+    const report = await resolveLive({ ...options, ...group, all: false, itemIds: [...group.itemIds], dryRun: resolveDryRun });
     if (report.partial === true) internalPartial = true;
     warnings.push(...(report.warnings || []));
     for (const item of report.resolved) items.set(item.item_id, item);
@@ -60,6 +119,7 @@ export async function fetchItems({
     throw new UniversityFetchError("ITEM_NOT_FOUND", "A requested item could not be resolved.", { warnings: [...upstreamWarnings, ...warnings] });
   }
   const fetched = await fetchLive({ ...options, destRoot, actor, includeBundles, force,
+    ...(dryRunFlag === undefined ? {} : { dry_run: dryRunFlag }),
     resolvedItems: refs.map(ref => items.get(ref.item_id)) });
   const hasUpstreamFailure = upstreamPartial || upstreamWarnings.some((w) =>
     ["ITEM_NOT_FOUND", "RESOLVE_ITEM_ERROR", "RESOLVE_FAILED", "LISTING_INCOMPLETE"].includes(w?.code)

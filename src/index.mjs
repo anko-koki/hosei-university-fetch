@@ -7,7 +7,8 @@ import {
   openManualLoginBrowser,
   stopDedicatedBrowser,
 } from "./browser/context.mjs";
-import { hasIncompleteListing, LMS_SOURCES, SOURCES, UniversityFetchError } from "./core/schema.mjs";
+import { hasIncompleteListing, KIND_HINTS, LMS_SOURCES, SOURCES, UniversityFetchError } from "./core/schema.mjs";
+import { normalizeSearchText } from "./core/text.mjs";
 import { DEFAULT_MANIFEST_PATH, loadLedger } from "./core/ledger.mjs";
 import {
   saveCredentials,
@@ -131,6 +132,47 @@ async function enumerateCourses({
   }
 }
 
+function validateListBooleanOption(value, name) {
+  if (value === undefined) return false;
+  if (typeof value !== "boolean") {
+    throw new UniversityFetchError("INVALID_ARGUMENT", `Parameter "${name}" must be a boolean.`);
+  }
+  return value;
+}
+
+function validateListKinds(kinds) {
+  if (kinds === undefined) return undefined;
+  if (!Array.isArray(kinds) || kinds.length === 0) {
+    throw new UniversityFetchError(
+      "INVALID_ARGUMENT",
+      `Parameter "kinds" must be a non-empty array of allowed kinds: ${KIND_HINTS.join(", ")}.`
+    );
+  }
+  const normalized = new Set();
+  for (const raw of kinds) {
+    if (typeof raw !== "string") {
+      throw new UniversityFetchError("INVALID_ARGUMENT", 'Parameter "kinds" must contain string values.');
+    }
+    const value = raw.trim().toLowerCase();
+    if (!KIND_HINTS.includes(value)) {
+      throw new UniversityFetchError(
+        "INVALID_ARGUMENT",
+        `Unknown kind "${raw}" in parameter "kinds". Allowed kinds: ${KIND_HINTS.join(", ")}.`
+      );
+    }
+    normalized.add(value);
+  }
+  return normalized;
+}
+
+function validateListQuery(query) {
+  if (query === undefined) return undefined;
+  if (typeof query !== "string" || !normalizeSearchText(query)) {
+    throw new UniversityFetchError("INVALID_ARGUMENT", 'Parameter "query" must be a non-blank string.');
+  }
+  return normalizeSearchText(query);
+}
+
 /**
  * Layer 1: Enumerate all items in a single course.
  */
@@ -144,6 +186,7 @@ async function enumerateItems({
   port,
   headed = false,
   env, runtimeConfig, vpnMode, probe, vpnFallback = withMoodleVpnFallback, pythonBin,
+  unfetched_only, unfetchedOnly: unfetchedOnlyOption, kinds, query,
 } = {}) {
   const tStart = performance.now();
   if (!SOURCES.includes(source)) {
@@ -151,10 +194,16 @@ async function enumerateItems({
       allowed: [...SOURCES],
     });
   }
-  await prepareSources(source, LMS_SOURCES, { env, runtimeConfig, mode: vpnMode, probe }, vpnFallback);
+  const unfetchedOnly = validateListBooleanOption(
+    unfetchedOnlyOption !== undefined ? unfetchedOnlyOption : unfetched_only,
+    "unfetched_only"
+  );
+  const kindsFilter = validateListKinds(kinds);
+  const queryKey = validateListQuery(query);
   if (!course || !String(course).trim()) {
     throw new UniversityFetchError("INVALID_ARGUMENT", "Missing required parameter: course");
   }
+  await prepareSources(source, LMS_SOURCES, { env, runtimeConfig, mode: vpnMode, probe }, vpnFallback);
 
   const ledger = loadLedger(manifestPath, { env });
   const tb0 = performance.now();
@@ -174,14 +223,37 @@ async function enumerateItems({
       res.warnings.unshift(ledger.warning);
     }
 
+    const originalItems = res.items;
     const incomplete = hasIncompleteListing(res.warnings);
+    const ok = !incomplete || originalItems.length > 0;
+    const partial = incomplete && originalItems.length > 0;
+    const hasFilter = unfetchedOnly || kindsFilter !== undefined || queryKey !== undefined;
+    const totalItems = originalItems.length;
+    const unfetchedStatusUnknown = unfetchedOnly && Boolean(ledger.warning);
+    const filteredItems = hasFilter
+      ? (unfetchedStatusUnknown
+          ? []
+          : originalItems.filter((item) => {
+              if (unfetchedOnly && item.already_fetched !== false) return false;
+              if (kindsFilter !== undefined && !kindsFilter.has(String(item.kind_hint ?? "").trim().toLowerCase())) {
+                return false;
+              }
+              if (queryKey !== undefined) {
+                const title = normalizeSearchText(item.title);
+                const section = normalizeSearchText(item.section);
+                if (!title.includes(queryKey) && !section.includes(queryKey)) return false;
+              }
+              return true;
+            }))
+      : originalItems;
     return {
-      ok: !incomplete || res.items.length > 0,
-      partial: incomplete && res.items.length > 0,
+      ok,
+      partial,
       safety_audit: browser?.guard.audit || res.safety_audit,
       source: res.source,
       course: res.course,
-      items: res.items,
+      ...(hasFilter ? { total_items: totalItems } : {}),
+      items: filteredItems,
       timings_ms: {
         browser_connect_ms: browserConnectMs,
         course_load_ms: courseLoadMs,

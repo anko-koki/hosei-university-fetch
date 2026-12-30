@@ -96,6 +96,10 @@ const BOOLEAN_FLAGS = new Set([
   "yes",
   "create-base-dir",
   "check-exists",
+  "no-commit",
+  "unfetched-only",
+  "unread-only",
+  "dry-run",
 ]);
 
 const SHORT_FLAGS = new Map([
@@ -268,9 +272,9 @@ function usageText() {
     "  university-fetch auth-set --source <webclass|moodle> --username <id> [--backend <keychain|secret_service>]  (reads password from stdin)",
     "  university-fetch auth-clear --source <webclass|moodle|all> [--backend <keychain|secret_service>] [--pretty]",
     "  university-fetch list-courses [--source webclass|moodle|site|all] [--profile-dir <dir>] [--browser-port <port>] [--headed] [--args-file <path|->] [--pretty]",
-    "  university-fetch list-items --source <webclass|moodle|site> --course <code|name|url> [--manifest <path>] [--profile-dir <dir>] [--browser-port <port>] [--headed] [--args-file <path|->] [--pretty]",
+    "  university-fetch list-items --source <webclass|moodle|site> --course <code|name|url> [--unfetched-only] [--kinds <csv>] [--query <text>] [--manifest <path>] [--profile-dir <dir>] [--browser-port <port>] [--headed] [--args-file <path|->] [--pretty]",
     "  university-fetch resolve-items --source <webclass|moodle|site> --course <code|name|url> (--items <id1,id2,...> | --all) [--concurrency <1..6>] [--manifest <path>] [--profile-dir <dir>] [--browser-port <port>] [--headed] [--args-file <path|->] [--pretty]",
-    "  university-fetch fetch-items (--input <resolved.json|-> | --args-file <path|->) [--concurrency <1..6>] [--manifest <path>] [--course-map <path>] [--dest-root <dir>] [--actor <name>] [--include-bundles] [--force] [--profile-dir <dir>] [--browser-port <port>] [--headed] [--pretty]",
+    "  university-fetch fetch-items (--input <resolved.json|-> | --items <csv> | --item-ids <csv> | --args-file <path|->) [--dry-run] [--concurrency <1..6>] [--manifest <path>] [--course-map <path>] [--dest-root <dir>] [--actor <name>] [--include-bundles] [--force] [--profile-dir <dir>] [--browser-port <port>] [--headed] [--pretty]",
     "  university-fetch get-due-items [--source <source>] [--course <course>] [--from <date>] [--to <date>] [--days <N>] [--include-body | --no-body] [--args-file <path|->] [--pretty]",
     "  university-fetch sweep-due-text [--source <source>] [--course <course>] [--from <date>] [--to <date>] [--days <N>] [--args-file <path|->] [--pretty]",
     "  university-fetch get-timetable [--date <YYYY-MM-DD>] [--args-file <path|->] [--pretty]",
@@ -281,8 +285,8 @@ function usageText() {
     "  university-fetch list-faculty-news --faculty <faculty> [--year <YYYY>] [--audience <all|students>] [--source <source>] [--max-items <N>] [--refresh] [--cache-dir <dir>] [--args-file <path|->] [--pretty]",
     "  university-fetch get-faculty-news-item --faculty <faculty> --source <source> (--item-id <id> | --item_id <id>) [--year <YYYY>] [--refresh] [--cache-dir <dir>] [--args-file <path|->] [--pretty]",
     "  university-fetch search-materials --query <text> [--source <webclass|moodle|site|all>] [--course <course>] [--limit <1..500>] [--ext <ext1,ext2,...>] [--extensions <ext1,ext2,...>] [--since <YYYY-MM-DD|ISO-8601>] [--check-exists] [--manifest <path>] [--course-map <path>] [--args-file <path|->] [--pretty]",
-    "  university-fetch get-course-updates [--source <webclass|moodle|site|all>] [--course <code|name>] [--args-file <path|->] [--pretty]",
-    "  university-fetch list-hoppii-items [--source <all|messages|bulletin>] [--folder|--message-folder <inbox|sent|trash_inbox|trash_sent|draft>] [--range|--message-range <all|3months|6months>] [--scope|--bulletin-scope <active|history|saved>] [--year <YYYY>] [--max-pages <N>] [--refresh] [--args-file <path|->] [--pretty]",
+    "  university-fetch get-course-updates [--source <webclass|moodle|site|all>] [--course <code|name>] [--no-commit] [--unfetched-only] [--kinds <csv>] [--args-file <path|->] [--pretty]",
+    "  university-fetch list-hoppii-items [--source <all|messages|bulletin>] [--folder|--message-folder <inbox|sent|trash_inbox|trash_sent|draft>] [--range|--message-range <all|3months|6months>] [--scope|--bulletin-scope <active|history|saved>] [--year <YYYY>] [--max-pages <N>] [--refresh] [--unread-only] [--query <text>] [--limit <1..500>] [--since <YYYY-MM-DD|ISO-8601>] [--args-file <path|->] [--pretty]",
     "  university-fetch get-hoppii-item --item-id <hoppii:msg:ID|hoppii:bulletin:ID> [--source <messages|bulletin>] [--folder|--message-folder <folder>] [--range|--message-range <range>] [--scope|--bulletin-scope <scope>] [--max-pages <N>] [--refresh] [--args-file <path|->] [--pretty]  (note: marks unread Hoppii items as read on the server)",
     "  university-fetch diff-tasks (--input <notion-task-array.json|-> | --args-file <path|->) [--source <webclass|moodle|site|all>] [--course <course>] [--from <date>] [--to <date>] [--pretty]",
     "",
@@ -292,17 +296,22 @@ function usageText() {
     "  --course <query>        Course code (e.g. C0101), course name, or course URL",
     "  --year <YYYY>           Academic year for deadlines, syllabus, news, task comparisons and list-hoppii-items (not get-hoppii-item)",
     "  --term <spring|fall>    Academic term for deadlines, syllabus and task comparisons",
-    "  --items <id1,id2,...>   Comma-separated item_ids to resolve",
+    "  --items <id1,id2,...>   Comma-separated item_ids to resolve or fetch (fetch-items also accepts alias --item-ids)",
     "  --all                   Resolve all items in the course",
+    "  --dry-run               Plan fetch-items without downloading material files, creating course folders/temporary staging directories, replaying pending journals, or updating manifest.json/.pending (live LMS re-resolution uses the dedicated browser session like resolve_items)",
+    "  --no-commit             Compare get-course-updates against the existing snapshot without writing snapshots",
+    "  --unfetched-only        Only return items/candidates where already_fetched is false",
+    "  --unread-only           Only return Hoppii items where is_read is false",
+    "  --kinds <csv>           Comma-separated kind filters (list-items / get-course-updates)",
     "  --concurrency <1..6>    Bounded parallel resolve/fetch concurrency (default: 4)",
     "  --input <path|->        Resolved manifest or Notion task JSON file path, or '-' to read from stdin",
     "  --include-body          Include deadline body sweep for get-due-items (default: true)",
     "  --no-body               Skip deadline body sweep for get-due-items",
     "  --include-loan-status   Fetch live OPAC loan status for physical holdings (default: true)",
     "  --no-loan-status        Skip live OPAC loan status lookup",
-    "  --limit <1..500>        Maximum number of search-materials results (total_count and truncated are always reported)",
+    "  --limit <1..500>        Maximum number of results for search-materials or list-hoppii-items (total_count and truncated are reported)",
     "  --ext <ext1,ext2,...>   Filter search-materials by file extension (comma-separated; alias --extensions; case-insensitive, optional leading dot)",
-    "  --since <date|iso>      Only include search-materials fetched at/after YYYY-MM-DD (JST midnight) or ISO-8601 timestamp with timezone",
+    "  --since <date|iso>      Only include search-materials/list-hoppii-items at/after YYYY-MM-DD (JST midnight) or ISO-8601 timestamp with timezone",
     "  --check-exists          Stat returned search-materials files; adds exists per result and missing_count",
     "  --vpn-mode <mode>       external | helper | disabled for login and course operations",
     "  --course-sites <path>   Course site allowlist for course operations",
@@ -388,16 +397,31 @@ async function main() {
       if (tool === "fetch_items") {
         const hasInput = validatedInputPath !== undefined;
         const hasArgsFile = validatedArgsFile !== undefined;
+        const hasItemsFlag = flags.items !== undefined;
+        const hasItemIdsFlag = flags["item-ids"] !== undefined;
+        const hasItemIdFlags = hasItemsFlag || hasItemIdsFlag;
+        if (hasItemsFlag && hasItemIdsFlag) {
+          throw new UniversityFetchError(
+            "INVALID_ARGUMENT",
+            "Flags --items and --item-ids cannot be combined."
+          );
+        }
         if (hasInput && hasArgsFile) {
           throw new UniversityFetchError(
             "INVALID_ARGUMENT",
             "Specify either --input or --args-file, not both."
           );
         }
-        if (!hasInput && !hasArgsFile) {
+        if (hasInput && hasItemIdFlags) {
           throw new UniversityFetchError(
             "INVALID_ARGUMENT",
-            "Specify --input <resolved.json|-> or --args-file <args.json|-> containing resolve-items output."
+            "Specify either --input (resolved_items) or --items/--item-ids, not both."
+          );
+        }
+        if (!hasInput && !hasArgsFile && !hasItemIdFlags) {
+          throw new UniversityFetchError(
+            "INVALID_ARGUMENT",
+            "Specify --input <resolved.json|->, --args-file <args.json|->, or --items <id1,id2,...> (resolved_items or item_ids)."
           );
         }
         if (hasInput) {
@@ -416,8 +440,16 @@ async function main() {
           }
           baseArgs = { resolved_items: parsed };
           skipShapeValidation = true;
-        } else {
+        } else if (hasArgsFile) {
           baseArgs = readArgsFile(validatedArgsFile, tool);
+          if (hasItemIdFlags && baseArgs.resolved_items !== undefined) {
+            throw new UniversityFetchError(
+              "INVALID_ARGUMENT",
+              'Cannot combine "resolved_items" from --args-file with --items/--item-ids; resolved_items and item_ids are mutually exclusive.'
+            );
+          }
+        } else {
+          baseArgs = {};
         }
       } else if (tool === "diff_tasks") {
         const hasInput = validatedInputPath !== undefined;

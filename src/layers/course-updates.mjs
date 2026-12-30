@@ -11,6 +11,47 @@ import { listMoodleCourses, listMoodleItems } from "../sources/moodle.mjs";
 import { listSiteCourses, listSiteItems } from "../sources/site.mjs";
 import { enterWebClassViaHoppii, extractCoursesFromTimetable, listWebClassItemsWithPage } from "../sources/webclass.mjs";
 
+const COURSE_UPDATE_KINDS = Object.freeze([
+  "added",
+  "renamed",
+  "became_available",
+  "became_unavailable",
+  "removed",
+]);
+
+function validateBooleanOption(value, name) {
+  if (value === undefined) return false;
+  if (typeof value !== "boolean") {
+    throw new UniversityFetchError("INVALID_ARGUMENT", `Parameter "${name}" must be a boolean.`);
+  }
+  return value;
+}
+
+function validateKinds(kinds) {
+  if (kinds === undefined) return undefined;
+  if (!Array.isArray(kinds) || kinds.length === 0) {
+    throw new UniversityFetchError(
+      "INVALID_ARGUMENT",
+      `Parameter "kinds" must be a non-empty array of allowed kinds: ${COURSE_UPDATE_KINDS.join(", ")}.`
+    );
+  }
+  const normalized = new Set();
+  for (const raw of kinds) {
+    if (typeof raw !== "string") {
+      throw new UniversityFetchError("INVALID_ARGUMENT", 'Parameter "kinds" must contain string values.');
+    }
+    const value = raw.trim().toLowerCase();
+    if (!COURSE_UPDATE_KINDS.includes(value)) {
+      throw new UniversityFetchError(
+        "INVALID_ARGUMENT",
+        `Unknown kind "${raw}" in parameter "kinds". Allowed kinds: ${COURSE_UPDATE_KINDS.join(", ")}.`
+      );
+    }
+    normalized.add(value);
+  }
+  return normalized;
+}
+
 function compareItems(prior, current, context, ledger) {
   if (!prior) return [];
   const candidates = [];
@@ -45,7 +86,7 @@ function compareItems(prior, current, context, ledger) {
   return candidates;
 }
 
-async function updateCourse({ list, entry, context, ledger, snapshotDir, warnings, now, env, runtimeConfig, pythonBin }) {
+async function updateCourse({ list, entry, context, ledger, snapshotDir, warnings, now, env, runtimeConfig, pythonBin, noCommit = false }) {
   const file = courseSnapshotPath(snapshotDir, entry);
   for (let attempt = 0; attempt < 3; attempt++) {
     const prior = await readCourseSnapshot(file);
@@ -68,6 +109,20 @@ async function updateCourse({ list, entry, context, ledger, snapshotDir, warning
       };
     }
     const current = { version: 1, revision: (prior?.revision ?? 0) + 1, ...context, checked_at, items };
+    if (noCommit) {
+      return {
+        candidates: prior ? compareItems(prior, current, context, ledger) : [],
+        coverage: prior
+          ? {
+              ...context, status: "compared",
+              items: listed.items.length, checked_at, previous_checked_at: prior.checked_at,
+            }
+          : {
+              ...context, status: "baseline_missing",
+              items: listed.items.length, checked_at, previous_checked_at: null,
+            },
+      };
+    }
     if (await commitCourseSnapshot(file, current, { env, runtimeConfig, pythonBin })) {
       return {
         candidates: compareItems(prior, current, context, ledger),
@@ -105,6 +160,7 @@ function courseReaders(getBrowser, vpnFallback, { courseMapPath, courseSitesPath
 
 export async function getCourseUpdates({
   source = "all", course, manifestPath, courseMapPath, courseSitesPath, snapshotDir, env, runtimeConfig, vpnMode: mode, probe, vpnFallback: fallback, profileDir, port, headed = false, pythonBin,
+  no_commit, noCommit: noCommitOption, unfetched_only, unfetchedOnly: unfetchedOnlyOption, kinds,
 } = {}, {
   readers: suppliedReaders, now = () => new Date(), vpnFallback = fallback ?? withMoodleVpnFallback, mappings,
 } = {}) {
@@ -114,6 +170,9 @@ export async function getCourseUpdates({
   if (course !== undefined && (typeof course !== "string" || !course.trim())) {
     throw new UniversityFetchError("INVALID_ARGUMENT", "Course must be a non-empty course code or name.");
   }
+  const noCommit = validateBooleanOption(noCommitOption !== undefined ? noCommitOption : no_commit, "no_commit");
+  const unfetchedOnly = validateBooleanOption(unfetchedOnlyOption !== undefined ? unfetchedOnlyOption : unfetched_only, "unfetched_only");
+  const kindsFilter = validateKinds(kinds);
 
   snapshotDir = assertSnapshotDirAllowed(snapshotDir ?? resolveSnapshotDir(env));
   const config = { env, runtimeConfig, mode, probe };
@@ -183,7 +242,7 @@ export async function getCourseUpdates({
       for (const entry of courses) {
         const context = { source: src, course_code: entry.course_code, course_name: redactText(entry.course_name) };
         try {
-          const result = await updateCourse({ list, entry: { ...entry, source: src }, context, ledger, snapshotDir, warnings, now, env, runtimeConfig, pythonBin });
+          const result = await updateCourse({ list, entry: { ...entry, source: src }, context, ledger, snapshotDir, warnings, now, env, runtimeConfig, pythonBin, noCommit });
           candidates.push(...result.candidates);
           coverage.push(rosterIncomplete ? { ...result.coverage, roster_incomplete: true } : result.coverage);
         } catch (error) {
@@ -202,10 +261,21 @@ export async function getCourseUpdates({
   }
   const failedAny = coverage.some(row => row.status === "failed");
   const incompleteRosterAny = coverage.some(row => row.roster_incomplete === true);
-  const updatedAny = coverage.some(row => ["baseline_created", "compared"].includes(row.status));
+  const updatedAny = coverage.some(row => ["baseline_created", "compared", "baseline_missing"].includes(row.status));
   const ok = !failedAny || updatedAny;
+  const hasCandidateFilter = unfetchedOnly || kindsFilter !== undefined;
+  const totalCandidates = candidates.length;
+  const filteredCandidates = hasCandidateFilter
+    ? candidates.filter(candidate =>
+        (!unfetchedOnly || candidate.already_fetched === false) &&
+        (kindsFilter === undefined || kindsFilter.has(candidate.kind)))
+    : candidates;
   return {
-    ok, partial: ok && ((failedAny && updatedAny) || incompleteRosterAny), coverage, candidates, warnings,
+    ok, partial: ok && ((failedAny && updatedAny) || incompleteRosterAny),
+    ...(noCommit ? { committed: false } : {}),
+    coverage,
+    ...(hasCandidateFilter ? { total_candidates: totalCandidates } : {}),
+    candidates: filteredCandidates, warnings,
     timings_ms: { total_ms: Math.round(performance.now() - startedAt) },
   };
 }

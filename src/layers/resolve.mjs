@@ -234,23 +234,91 @@ function formatInfoMarkdown({ heading, courseName, section, url, availability, d
   return lines.join("\n");
 }
 
-async function probeMoodleUrl(requestContext, url, config) {
+const MOODLE_REDIRECT_STATUSES = [301, 302, 303, 307, 308];
+const MOODLE_HEAD_UNSUPPORTED_STATUSES = [405, 501];
+
+function moodleRedirectTarget(location, url, config) {
+  const next = new URL(location, url);
+  assertMoodleHtmlNotLogin("", next.href, config);
+  if (!["http:", "https:"].includes(next.protocol) || next.username || next.password) {
+    throw new SafetyViolationError("Invalid Moodle redirect destination.");
+  }
+}
+
+async function probeMoodleUrl(requestContext, url, config, { dryRun = false, allowHeadUnsupportedSkip = false } = {}) {
   assertSafeResolveUrl(url);
+  if (dryRun === true && typeof requestContext.head === "function") {
+    const headResp = await requestContext.head(url, { maxRedirects: 0 });
+    try {
+      const status = headResp.status();
+      const headers = headResp.headers();
+      const contentType = headers["content-type"] || "";
+      const contentDisposition = headers["content-disposition"] || "";
+      const contentLength = headers["content-length"] ? Number(headers["content-length"]) : null;
+      const location = headers.location || "";
+      const finalUrl = typeof headResp.url === "function" ? headResp.url() : url;
+
+      if (MOODLE_HEAD_UNSUPPORTED_STATUSES.includes(status)) {
+        if (allowHeadUnsupportedSkip) {
+          return {
+            status,
+            finalUrl,
+            location: "",
+            contentType: "",
+            contentDisposition: "",
+            contentLength: null,
+            html: null,
+            dryRunProbeSkipped: "head_unsupported",
+          };
+        }
+        // Fall through to the safe redirect-free GET probe for endpoints whose
+        // body may be an HTML wrapper or an external redirect (e.g. /mod/url/).
+      } else if (MOODLE_REDIRECT_STATUSES.includes(status) && location) {
+        moodleRedirectTarget(location, url, config);
+        return {
+          status,
+          finalUrl,
+          location,
+          contentType,
+          contentDisposition,
+          contentLength,
+          html: null,
+        };
+      } else if (status !== 200) {
+        throw new UniversityFetchError("HTTP_ERROR", `Moodle returned HTTP ${status}`, { status });
+      } else {
+        const mime = String(contentType).split(";")[0].trim().toLowerCase();
+        const isHtmlWrapper = mime === "text/html" && !contentDisposition;
+        if (!isHtmlWrapper) {
+          // Direct file response (or unknown non-HTML): never GET the material body during dry-run.
+          return {
+            status: 200,
+            finalUrl,
+            location: "",
+            contentType,
+            contentDisposition,
+            contentLength,
+            html: null,
+            dryRunNonHtml: true,
+          };
+        }
+        // HEAD returned an HTML wrapper page; read it with the existing GET path below.
+      }
+    } finally {
+      await headResp.dispose?.();
+    }
+  }
   const resp = await requestContext.get(url, { maxRedirects: 0 });
   try {
     const status = resp.status();
     const headers = resp.headers();
     const contentType = headers["content-type"] || "";
     const location = headers.location || "";
-    if (status !== 200 && !([301, 302, 303, 307, 308].includes(status) && location)) {
+    if (status !== 200 && !(MOODLE_REDIRECT_STATUSES.includes(status) && location)) {
       throw new UniversityFetchError("HTTP_ERROR", `Moodle returned HTTP ${status}`, { status });
     }
     if (location && status !== 200) {
-      const next = new URL(location, url);
-      assertMoodleHtmlNotLogin("", next.href, config);
-      if (!["http:", "https:"].includes(next.protocol) || next.username || next.password) {
-        throw new SafetyViolationError("Invalid Moodle redirect destination.");
-      }
+      moodleRedirectTarget(location, url, config);
     }
     return {
       status, finalUrl: resp.url(), location, contentType,
@@ -261,6 +329,29 @@ async function probeMoodleUrl(requestContext, url, config) {
   } finally {
     await resp.dispose();
   }
+}
+
+function buildMoodleHeadUnsupportedDryRunItem(baseFields, url, title) {
+  const skipped = buildResolvedItem({
+    ...baseFields,
+    resolved_type: "single_file",
+    artifacts: [
+      {
+        name: sanitizeFilename(title || "resource"),
+        url,
+        mime_hint: "application/octet-stream",
+        size: null,
+        kind: "file",
+        dry_run_unprobed: true,
+      },
+    ],
+    requires_human: false,
+    notes: "ドライラン時はサーバーが HEAD 非対応のため教材本体の GET 取得をスキップしました（本番取得時に解決・検証されます）",
+    metadata: { dry_run_probe_skipped: "head_unsupported" },
+  });
+  // buildResolvedItem intentionally normalizes known artifact fields; retain the dry-run marker.
+  if (skipped.artifacts[0]) skipped.artifacts[0].dry_run_unprobed = true;
+  return skipped;
 }
 
 function assertMoodleHtmlNotLogin(html, finalUrl, config) {
@@ -408,7 +499,7 @@ async function evaluateOnHtml(page, html, baseUrl, extractorFn) {
 /**
  * Resolve a single Moodle item strictly read-only.
  */
-export async function resolveMoodleItem({ item, page, requestContext, config = page?.config }) {
+export async function resolveMoodleItem({ item, page, requestContext, config = page?.config, dryRun = false }) {
   const baseFields = {
     item_id: item.item_id,
     source: "moodle",
@@ -464,7 +555,7 @@ export async function resolveMoodleItem({ item, page, requestContext, config = p
 
   // 1. Moodle URL (external link)
   if (pathname.includes("/mod/url/")) {
-    const probe = await probeMoodleUrl(requestContext, item.url, config);
+    const probe = await probeMoodleUrl(requestContext, item.url, config, { dryRun });
     if (probe.status >= 300 && probe.status < 400 && probe.location) {
       const target = new URL(probe.location, item.url).toString();
       return buildResolvedItem({
@@ -474,6 +565,20 @@ export async function resolveMoodleItem({ item, page, requestContext, config = p
         requires_human: false,
         notes: "外部リンク。URLのみ記録し自動取得は対象外",
         metadata: { external_url: target },
+      });
+    }
+    if (dryRun && probe.dryRunNonHtml) {
+      return buildResolvedItem({
+        ...baseFields,
+        resolved_type: "unavailable",
+        artifacts: [],
+        requires_human: true,
+        notes: "MoodleのURLアクティビティから非HTML応答を検出したため、dry-run時は本文GETを省略しました",
+        metadata: {
+          checked_url: probe.finalUrl || item.url,
+          ...(probe.contentType ? { content_type: probe.contentType } : {}),
+          dry_run_non_html_skipped: true,
+        },
       });
     }
 
@@ -538,7 +643,13 @@ export async function resolveMoodleItem({ item, page, requestContext, config = p
 
   // 2. Moodle Resource (direct file, embedded PDF, zip, or video)
   if (pathname.includes("/mod/resource/")) {
-    const probe = await probeMoodleUrl(requestContext, item.url, config);
+    const probe = await probeMoodleUrl(requestContext, item.url, config, {
+      dryRun,
+      allowHeadUnsupportedSkip: true,
+    });
+    if (probe.dryRunProbeSkipped === "head_unsupported") {
+      return buildMoodleHeadUnsupportedDryRunItem(baseFields, item.url, item.title);
+    }
     let targetUrl = item.url;
     let headers = probe;
 
@@ -550,6 +661,13 @@ export async function resolveMoodleItem({ item, page, requestContext, config = p
         try {
           const h = headResp.headers();
           const status = headResp.status();
+          if (
+            dryRun === true &&
+            MOODLE_HEAD_UNSUPPORTED_STATUSES.includes(status) &&
+            !targetUrl.includes("/pluginfile.php/")
+          ) {
+            return buildMoodleHeadUnsupportedDryRunItem(baseFields, targetUrl, item.title);
+          }
           // Some file servers support GET only. The download still verifies the bytes.
           if (status !== 200 && ![405, 501].includes(status)) {
             if (h.location) assertMoodleHtmlNotLogin("", new URL(h.location, targetUrl).href, config);
@@ -576,10 +694,13 @@ export async function resolveMoodleItem({ item, page, requestContext, config = p
     }
 
     const ct = String(headers.contentType || "").split(";")[0].trim().toLowerCase();
+    const dryRunNoGetFile =
+      dryRun === true && probe.status === 200 && probe.html === null && !probe.dryRunProbeSkipped;
     const isDirectFile =
       targetUrl.includes("/pluginfile.php/") ||
       Boolean(headers.contentDisposition) ||
-      (ct && ct !== "text/html");
+      (ct && ct !== "text/html") ||
+      dryRunNoGetFile;
 
     if (isDirectFile) {
       const cdName = parseContentDispositionFilename(headers.contentDisposition);
@@ -1106,16 +1227,47 @@ export async function resolveMoodleItem({ item, page, requestContext, config = p
  * Unwrap WebClass `file_down.php` intermediate HTML ("ファイルのダウンロード")
  * to its real `/webclass/download.php/...` binary URL (read-only GET).
  */
-async function unwrapWebClassFileDownUrl(requestContext, fileDownUrl) {
+function isDryRunHtmlIntermediateResponse(resp) {
+  if (!resp || typeof resp.ok !== "function" || !resp.ok()) return false;
+  const status = readResponseStatus(resp);
+  if (status !== null && status !== 200) return false;
+  const headers = typeof resp.headers === "function" ? resp.headers() : {};
+  const mime = String(headers["content-type"] || "").split(";")[0].trim().toLowerCase();
+  const disposition = headers["content-disposition"] || "";
+  return mime === "text/html" && !disposition;
+}
+
+async function unwrapWebClassFileDownUrl(requestContext, fileDownUrl, { dryRun = false } = {}) {
   if (!requestContext || !fileDownUrl || !fileDownUrl.includes("/webclass/file_down.php")) {
     return fileDownUrl;
   }
+  if (dryRun === true) {
+    if (typeof requestContext.head !== "function") {
+      return fileDownUrl;
+    }
+    let headResp;
+    try {
+      headResp = await requestContext.head(fileDownUrl, { maxRedirects: 0, timeout: 15000 });
+      if (!isDryRunHtmlIntermediateResponse(headResp)) return fileDownUrl;
+    } catch {
+      return fileDownUrl;
+    } finally {
+      await headResp?.dispose?.();
+    }
+  }
   let resp;
   try {
-    resp = await requestContext.get(fileDownUrl, { timeout: 15000 });
-    if (!resp.ok()) return fileDownUrl;
-    const ct = (resp.headers()["content-type"] || "").toLowerCase();
-    if (!ct.includes("text/html")) return fileDownUrl;
+    resp = await requestContext.get(
+      fileDownUrl,
+      dryRun === true ? { maxRedirects: 0, timeout: 15000 } : { timeout: 15000 }
+    );
+    if (dryRun === true) {
+      if (!isDryRunHtmlIntermediateResponse(resp)) return fileDownUrl;
+    } else {
+      if (!resp.ok()) return fileDownUrl;
+      const ct = (resp.headers()["content-type"] || "").toLowerCase();
+      if (!ct.includes("text/html")) return fileDownUrl;
+    }
     const html = await resp.text();
     const m = html.match(/href\s*=\s*['"]([^'"]*\/webclass\/download\.php\/[^'"]+)['"]/i);
     if (m) {
@@ -1133,7 +1285,7 @@ async function unwrapWebClassFileDownUrl(requestContext, fileDownUrl) {
 export async function resolveWebClassFileDownArtifacts(
   fileDownLinks,
   directDataFiles,
-  { requestContext, title }
+  { requestContext, title, dryRun = false }
 ) {
   const linkMeta = fileDownLinks.map((link) => {
     const name = filenameFromUrl(link.href, title);
@@ -1174,7 +1326,7 @@ export async function resolveWebClassFileDownArtifacts(
       directExtCounts.get(extension) === 1;
     const url = unambiguous
       ? directUrl
-      : await unwrapWebClassFileDownUrl(requestContext, link.href);
+      : await unwrapWebClassFileDownUrl(requestContext, link.href, { dryRun });
     artifacts.push({
       name,
       url,
@@ -1325,7 +1477,7 @@ function inspectWebClassStartPage() {
 /**
  * Resolve a single WebClass item strictly read-only.
  */
-export async function resolveWebClassItem({ item, liveUrl, page, pwPage, guard, requestContext, config = page?.config }) {
+export async function resolveWebClassItem({ item, liveUrl, page, pwPage, guard, requestContext, config = page?.config, dryRun = false }) {
   const baseFields = {
     item_id: item.item_id,
     source: "webclass",
@@ -1817,7 +1969,7 @@ export async function resolveWebClassItem({ item, liveUrl, page, pwPage, guard, 
             });
             if (currentAcs) params.set("acs_", currentAcs);
             const fileDownUrl = `${DEFAULT_URLS.webclassOrigin}/webclass/file_down.php?${params.toString()}`;
-            dlUrl = await unwrapWebClassFileDownUrl(requestContext, fileDownUrl);
+            dlUrl = await unwrapWebClassFileDownUrl(requestContext, fileDownUrl, { dryRun });
           }
 
           artifacts.push({
@@ -2106,6 +2258,7 @@ export async function resolveWebClassItem({ item, liveUrl, page, pwPage, guard, 
   const artifacts = await resolveWebClassFileDownArtifacts(fileDownLinks, directDataFiles, {
     requestContext,
     title: item.title,
+    dryRun,
   });
   for (const artifact of artifacts) {
     assertConsistentWebClassIds(
@@ -2286,6 +2439,7 @@ export async function resolveItems({
   port,
   headed = false,
   env, runtimeConfig, vpnMode, probe, vpnFallback = withMoodleVpnFallback, pythonBin,
+  dryRun = false,
 } = {}) {
   const tStart = performance.now();
   if (!SOURCES.includes(source)) {
@@ -2403,6 +2557,7 @@ export async function resolveItems({
                   item,
                   page,
                   requestContext: browser.request,
+                  dryRun,
                 });
                 return { ok: true, res, ms: Math.round(performance.now() - ti0), item };
               } catch (err) {
@@ -2438,6 +2593,7 @@ export async function resolveItems({
                 pwPage,
                 guard,
                 requestContext: browser.request,
+                dryRun,
               });
               const secNorm = String(res.section || "").normalize("NFKC").trim();
               if (dateSectionMap.has(secNorm)) {
