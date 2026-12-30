@@ -13,6 +13,11 @@ import {
   MCP_CLI_TOOL_MAP,
   CLI_TO_MCP_TOOL_MAP,
   KNOWN_MCP_COMMANDS,
+  CLI_COMMAND_FLAGS,
+  CLI_ONLY_COMMAND_SPECS,
+  CLI_ONLY_COMMANDS,
+  listCliSchemaCommands,
+  describeCliSchemaCommand,
   resolveMcpCommand,
   validateMcpToolArgs,
   parseArgsFileText,
@@ -165,10 +170,18 @@ test("parity drift lock: every MCP inputSchema property maps to a CLI flag and -
 
       const flagNames = mcpPropertyFlagNames(property);
       assert.ok(flagNames.length > 0, `${tool.name}.${property} has no flag alias`);
-      assert.ok(
-        flagNames.includes(property.replaceAll("_", "-")),
-        `${tool.name}.${property} must include kebab-case flag`
-      );
+      if (property === "resolved_items" || property === "notion_tasks") {
+        assert.deepEqual(
+          flagNames,
+          ["input"],
+          `${tool.name}.${property} must map to the existing --input CLI flag`
+        );
+      } else {
+        assert.ok(
+          flagNames.includes(property.replaceAll("_", "-")),
+          `${tool.name}.${property} must include kebab-case flag`
+        );
+      }
 
       // resolved_items / notion_tasks are supplied through --input / --args-file
       // rather than scalar CLI flags; both are covered by subprocess tests below.
@@ -200,6 +213,354 @@ test("parity drift lock: every MCP inputSchema property maps to a CLI flag and -
   }
 });
 
+test("schema registry bijection: all 19 MCP commands + 10 CLI-only commands match MCP_TOOLS and CLI_COMMAND_FLAGS", () => {
+  // Mirrors bin/university-fetch.mjs KNOWN_COMMANDS = CLI_ONLY_COMMANDS + KNOWN_MCP_COMMANDS.
+  const expectedKnownCommands = new Set([...CLI_ONLY_COMMANDS, ...KNOWN_MCP_COMMANDS]);
+  const expectedCanonicalCommands = new Set([
+    ...CLI_ONLY_COMMANDS,
+    ...Object.values(MCP_CLI_TOOL_MAP),
+  ]);
+  assert.equal(expectedKnownCommands.size, 48);
+  assert.equal(expectedCanonicalCommands.size, 29);
+  assert.equal(CLI_ONLY_COMMANDS.size, 10);
+  assert.deepEqual(
+    new Set(CLI_ONLY_COMMANDS),
+    new Set([
+      "schema", "help", "init", "doctor", "config", "courses",
+      "login", "browser-stop", "auth-set", "auth-clear",
+    ])
+  );
+  assert.deepEqual(new Set(Object.keys(CLI_ONLY_COMMAND_SPECS)), new Set(CLI_ONLY_COMMANDS));
+  assert.deepEqual(new Set(Object.keys(CLI_COMMAND_FLAGS)), expectedCanonicalCommands);
+  assert.deepEqual(
+    new Set(Object.values(MCP_CLI_TOOL_MAP)),
+    new Set(MCP_TOOLS.map((tool) => tool.name.replaceAll("_", "-")))
+  );
+
+  const summaries = listCliSchemaCommands();
+  assert.equal(summaries.length, 29);
+  assert.equal(new Set(summaries.map((entry) => entry.command)).size, 29);
+  assert.deepEqual(new Set(summaries.map((entry) => entry.command)), expectedCanonicalCommands);
+  assert.equal(summaries.filter((entry) => entry.mcp_tool !== null).length, 19);
+  assert.equal(summaries.filter((entry) => entry.mcp_tool === null).length, 10);
+  // Every KNOWN_MCP_COMMANDS alias (kebab and snake) resolves to the same detail.
+  for (const alias of KNOWN_MCP_COMMANDS) {
+    const resolved = resolveMcpCommand(alias);
+    assert.deepEqual(
+      describeCliSchemaCommand(alias),
+      describeCliSchemaCommand(resolved.canonicalCommand),
+      alias
+    );
+  }
+
+  for (const summary of summaries) {
+    assert.deepEqual(Object.keys(summary), [
+      "command", "aliases", "mcp_tool", "category", "description",
+      "read_only", "side_effects", "supports_args_file", "subcommands",
+    ]);
+    assert.equal(typeof summary.category, "string");
+    assert.ok(summary.category.length > 0);
+    assert.equal(typeof summary.description, "string");
+    assert.ok(summary.description.length > 0);
+    assert.equal(typeof summary.read_only, "boolean");
+    assert.equal(typeof summary.supports_args_file, "boolean");
+    assert.ok(Array.isArray(summary.aliases));
+    assert.ok(Array.isArray(summary.subcommands));
+    assert.equal(summary.side_effects === null, summary.read_only);
+
+    const detail = describeCliSchemaCommand(summary.command);
+    assert.deepEqual(Object.keys(detail), [
+      "command", "aliases", "mcp_tool", "category", "description", "read_only",
+      "side_effects", "supports_args_file", "args_file_schema",
+      ...(summary.command === "fetch-items" ? ["cli_defaults"] : []),
+      "cli_flags", "property_to_flags", "input_schema",
+      ...(CLI_ONLY_COMMAND_SPECS[summary.command]?.subcommand_schemas
+        ? ["subcommand_schemas"]
+        : []),
+      "subcommands",
+    ]);
+    assert.equal(detail.command, summary.command);
+    assert.equal(detail.mcp_tool, summary.mcp_tool);
+    assert.deepEqual(detail.aliases, summary.aliases);
+    assert.equal(detail.read_only, summary.read_only);
+    assert.equal(detail.side_effects, summary.side_effects);
+    assert.deepEqual(detail.subcommands, summary.subcommands);
+    assert.equal(detail.input_schema.type, "object");
+    const expectedFlags = [
+      ...new Set([...(CLI_COMMAND_FLAGS[summary.command] ?? []), "pretty", "help"]),
+    ];
+    assert.deepEqual(detail.cli_flags, expectedFlags);
+    assert.equal(new Set(detail.cli_flags).size, detail.cli_flags.length);
+
+    if (summary.mcp_tool !== null) {
+      const tool = toolByName(summary.mcp_tool);
+      assert.equal(summary.command, MCP_CLI_TOOL_MAP[summary.mcp_tool]);
+      assert.deepEqual(summary.aliases, [summary.mcp_tool]);
+      assert.equal(summary.supports_args_file, true);
+      assert.equal(summary.read_only, tool.annotations.readOnlyHint === true);
+      assert.equal(summary.description, tool.description);
+      assert.deepEqual(summary.subcommands, []);
+      assert.equal(detail.supports_args_file, true);
+      assert.equal(detail.args_file_schema, tool.inputSchema);
+      assert.equal(detail.input_schema, tool.inputSchema);
+      assert.deepEqual(Object.keys(detail.property_to_flags), Object.keys(tool.inputSchema.properties ?? {}));
+      for (const property of Object.keys(tool.inputSchema.properties ?? {})) {
+        assert.deepEqual(detail.property_to_flags[property], mcpPropertyFlagNames(property));
+        for (const flag of detail.property_to_flags[property]) {
+          assert.ok(
+            detail.cli_flags.includes(flag),
+            `${summary.command}.${property} flag ${flag} missing from cli_flags`
+          );
+          assert.notEqual(flag, "resolved-items", `${summary.command} must not advertise --resolved-items`);
+          assert.notEqual(flag, "notion-tasks", `${summary.command} must not advertise --notion-tasks`);
+        }
+      }
+    } else {
+      assert.equal(summary.supports_args_file, false);
+      assert.deepEqual(summary.aliases, []);
+      assert.ok(CLI_ONLY_COMMANDS.has(summary.command));
+      assert.equal(detail.supports_args_file, false);
+      assert.equal(detail.args_file_schema, null);
+      assert.deepEqual(detail.property_to_flags, {});
+      assert.equal(detail.input_schema.additionalProperties, false);
+      assert.equal(detail.input_schema.properties.flags.type, "object");
+      assert.equal(detail.input_schema.properties.flags.additionalProperties, false);
+      assert.deepEqual(
+        Object.keys(detail.input_schema.properties.flags.properties),
+        expectedFlags
+      );
+    }
+  }
+
+  assert.deepEqual(describeCliSchemaCommand("config").subcommands, ["path", "show", "set", "unset"]);
+  assert.deepEqual(describeCliSchemaCommand("courses").subcommands, ["init", "add"]);
+  assert.deepEqual(describeCliSchemaCommand("schema").subcommands, []);
+  assert.deepEqual(listCliSchemaCommands().find((entry) => entry.command === "schema").subcommands, []);
+  assert.throws(
+    () => describeCliSchemaCommand("unknown-cmd"),
+    (err) => err.code === "UNKNOWN_COMMAND" && /unknown-cmd/.test(err.message)
+  );
+});
+
+test("CLI-only schemas encode required flags, enums, stdin note, and per-subcommand constraints", () => {
+  const authSet = describeCliSchemaCommand("auth-set");
+  const authSetSchema = authSet.input_schema;
+  assert.deepEqual(authSetSchema.required, ["flags"]);
+  assert.deepEqual(authSetSchema.properties.flags.required, ["source", "username"]);
+  assert.equal(authSetSchema.properties.flags.properties.source.type, "string");
+  assert.deepEqual(
+    authSetSchema.properties.flags.properties.source.enum,
+    ["webclass", "moodle"]
+  );
+  assert.equal(authSetSchema.properties.flags.properties.username.type, "string");
+  assert.equal(authSetSchema.properties.flags.properties.username.minLength, 1);
+  assert.deepEqual(
+    authSetSchema.properties.flags.properties.backend.enum,
+    ["keychain", "secret_service"]
+  );
+  assert.equal(authSetSchema.properties.flags.required.includes("backend"), false);
+  assert.match(authSetSchema.description, /password/i);
+  assert.match(authSetSchema.description, /stdin/i);
+  assert.match(authSetSchema.stdin, /password/i);
+  assert.match(authSetSchema.stdin, /stdin/i);
+
+  const authClear = describeCliSchemaCommand("auth-clear");
+  const authClearSchema = authClear.input_schema;
+  assert.deepEqual(authClearSchema.required, ["flags"]);
+  assert.deepEqual(authClearSchema.properties.flags.required, ["source"]);
+  assert.deepEqual(
+    authClearSchema.properties.flags.properties.source.enum,
+    ["webclass", "moodle", "all"]
+  );
+  assert.deepEqual(
+    authClearSchema.properties.flags.properties.backend.enum,
+    ["keychain", "secret_service"]
+  );
+  assert.equal("username" in authClearSchema.properties.flags.properties, false);
+
+  const config = describeCliSchemaCommand("config");
+  assert.deepEqual(
+    Object.keys(config.input_schema.subcommand_schemas),
+    ["path", "show", "set", "unset"]
+  );
+  assert.deepEqual(config.subcommand_schemas, config.input_schema.subcommand_schemas);
+  const configSubs = config.input_schema.subcommand_schemas;
+  for (const sub of ["path", "show"]) {
+    assert.equal(configSubs[sub].properties.positional.minItems, 0);
+    assert.equal(configSubs[sub].properties.positional.maxItems, 0);
+    assert.deepEqual(configSubs[sub].allowed_flags, []);
+    assert.deepEqual(configSubs[sub].required_flags, []);
+    assert.deepEqual(Object.keys(configSubs[sub].properties.flags.properties), []);
+  }
+  assert.equal(configSubs.set.properties.positional.minItems, 2);
+  assert.equal(configSubs.set.properties.positional.maxItems, 2);
+  assert.deepEqual(configSubs.set.properties.positional.item_names, ["key", "value"]);
+  assert.deepEqual(configSubs.set.required, ["positional"]);
+  assert.equal(configSubs.unset.properties.positional.minItems, 1);
+  assert.equal(configSubs.unset.properties.positional.maxItems, 1);
+  assert.deepEqual(configSubs.unset.properties.positional.item_names, ["key"]);
+  assert.deepEqual(configSubs.unset.required, ["positional"]);
+
+  const courses = describeCliSchemaCommand("courses");
+  const coursesSubs = courses.input_schema.subcommand_schemas;
+  assert.deepEqual(courses.subcommand_schemas, coursesSubs);
+  assert.deepEqual(Object.keys(coursesSubs), ["init", "add"]);
+  const initSub = coursesSubs.init;
+  assert.deepEqual(initSub.allowed_flags, [
+    "source",
+    "base-dir",
+    "course-map",
+    "profile-dir",
+    "browser-port",
+    "headed",
+    "vpn-mode",
+  ]);
+  assert.deepEqual(
+    Object.keys(initSub.properties.flags.properties),
+    initSub.allowed_flags
+  );
+  assert.deepEqual(initSub.required_flags, []);
+  assert.equal(initSub.properties.flags.properties.source.enum.includes("all"), true);
+  assert.equal(initSub.properties.flags.properties.headed.type, "boolean");
+  for (const forbidden of ["code", "folder", "moodle-id", "webclass-code", "alias"]) {
+    assert.equal(initSub.allowed_flags.includes(forbidden), false, forbidden);
+    assert.equal(forbidden in initSub.properties.flags.properties, false, forbidden);
+  }
+
+  const addSub = coursesSubs.add;
+  assert.deepEqual(addSub.allowed_flags, [
+    "code",
+    "folder",
+    "moodle-id",
+    "webclass-code",
+    "alias",
+    "base-dir",
+    "course-map",
+  ]);
+  assert.deepEqual(
+    Object.keys(addSub.properties.flags.properties),
+    addSub.allowed_flags
+  );
+  assert.deepEqual(addSub.required_flags, ["code", "folder"]);
+  assert.deepEqual(addSub.properties.flags.required, ["code", "folder"]);
+  assert.deepEqual(courses.subcommand_schemas.add.required, ["flags"]);
+  assert.deepEqual(
+    courses.subcommand_schemas.add.properties.flags.required,
+    ["code", "folder"]
+  );
+  for (const forbidden of [
+    "source",
+    "headed",
+    "vpn-mode",
+    "profile-dir",
+    "browser-port",
+  ]) {
+    assert.equal(addSub.allowed_flags.includes(forbidden), false, forbidden);
+    assert.equal(forbidden in addSub.properties.flags.properties, false, forbidden);
+  }
+
+  const schemaDetail = describeCliSchemaCommand("schema");
+  assert.equal(schemaDetail.input_schema.properties.positional.minItems, 0);
+  assert.equal(schemaDetail.input_schema.properties.positional.maxItems, 1);
+  assert.equal(schemaDetail.input_schema.properties.positional.items.type, "string");
+});
+
+test("schema exposes --input mapping, CLI fetch-items actor default, and init side effects", () => {
+  const fetchDetail = describeCliSchemaCommand("fetch-items");
+  assert.deepEqual(fetchDetail.property_to_flags.resolved_items, ["input"]);
+  assert.equal(fetchDetail.cli_flags.includes("resolved-items"), false);
+  assert.equal(fetchDetail.cli_flags.includes("input"), true);
+  assert.deepEqual(fetchDetail.cli_defaults, {
+    actor: "cli",
+    env: "UNIVERSITY_FETCH_ACTOR",
+  });
+  assert.equal(fetchDetail.args_file_schema.properties.actor.default, "mcp");
+
+  const diffDetail = describeCliSchemaCommand("diff-tasks");
+  assert.deepEqual(diffDetail.property_to_flags.notion_tasks, ["input"]);
+  assert.equal(diffDetail.cli_flags.includes("notion-tasks"), false);
+  assert.equal(diffDetail.cli_flags.includes("input"), true);
+
+  const initDetail = describeCliSchemaCommand("init");
+  assert.match(initDetail.side_effects, /runtime\.json/);
+  assert.match(initDetail.side_effects, /course-folders\.json/);
+  assert.match(initDetail.side_effects, /base_dir/);
+});
+
+test("schema search-materials exposes exact MCP inputSchema, snake alias, and all new CLI flags", () => {
+  const tool = toolByName("search_materials");
+  const kebab = describeCliSchemaCommand("search-materials");
+  const snake = describeCliSchemaCommand("search_materials");
+  assert.deepEqual(snake, kebab);
+  assert.equal(kebab.command, "search-materials");
+  assert.equal(kebab.mcp_tool, "search_materials");
+  assert.deepEqual(kebab.aliases, ["search_materials"]);
+  assert.equal(kebab.category, "materials");
+  assert.equal(kebab.read_only, true);
+  assert.equal(kebab.side_effects, null);
+  assert.equal(kebab.supports_args_file, true);
+  assert.equal(kebab.args_file_schema, tool.inputSchema);
+  assert.equal(kebab.input_schema, tool.inputSchema);
+  assert.deepEqual(kebab.property_to_flags, {
+    query: ["query"],
+    source: ["source"],
+    course: ["course"],
+    limit: ["limit"],
+    extensions: ["ext", "extensions"],
+    since: ["since"],
+    check_exists: ["check-exists"],
+  });
+  for (const flag of [
+    "query", "source", "course", "limit", "ext", "extensions", "since",
+    "check-exists", "manifest", "course-map", "args-file", "pretty", "help",
+  ]) {
+    assert.ok(kebab.cli_flags.includes(flag), `missing cli flag ${flag}`);
+  }
+  assert.equal(kebab.cli_flags.length, new Set(kebab.cli_flags).size);
+});
+
+test("extractToolArgsFromFlags maps search-materials new flags and rejects invalid values", () => {
+  assert.deepEqual(
+    extractToolArgsFromFlags("search_materials", {
+      limit: "25",
+      ext: "pdf, .PPTX",
+      since: "2026-12-01",
+      "check-exists": true,
+    }),
+    {
+      limit: 25,
+      extensions: ["pdf", ".PPTX"],
+      since: "2026-12-01",
+      check_exists: true,
+    }
+  );
+  assert.deepEqual(
+    extractToolArgsFromFlags("search_materials", { extensions: "pdf,tex" }).extensions,
+    ["pdf", "tex"]
+  );
+  assert.deepEqual(
+    extractToolArgsFromFlags("search_materials", { ext: "pdf,tex", extensions: "pdf,tex" }).extensions,
+    ["pdf", "tex"]
+  );
+  for (const [flags, pattern] of [
+    [{ ext: "pdf", extensions: "tex" }, /Conflicting values/],
+    [{ ext: "pdf,,tex" }, /non-empty extensions/],
+    [{ ext: ",pdf" }, /non-empty extensions/],
+    [{ ext: "pdf," }, /non-empty extensions/],
+    [{ "check-exists": "maybe" }, /check-exists/],
+    [{ limit: "0" }, /limit/],
+    [{ limit: "501" }, /limit/],
+    [{ limit: "1.5" }, /limit/],
+    [{ limit: "abc" }, /limit/],
+  ]) {
+    assert.throws(
+      () => extractToolArgsFromFlags("search_materials", flags),
+      (err) => err.code === "INVALID_ARGUMENT" && pattern.test(err.message),
+      JSON.stringify(flags)
+    );
+  }
+});
+
 test("usageText lists all 19 kebab and snake aliases, --args-file, --concurrency, and direct CLI parity note", () => {
   const res = runCli(["--help"]);
   assert.equal(res.status, 0);
@@ -213,6 +574,11 @@ test("usageText lists all 19 kebab and snake aliases, --args-file, --concurrency
   assert.match(res.stdout, /compact JSON by default/);
   assert.match(res.stdout, /--pretty/);
   assert.match(res.stdout, /structured JSON errors \+ non-zero/);
+  assert.match(res.stdout, /university-fetch schema \[command\]/);
+  assert.match(res.stdout, /--limit <1\.\.500>/);
+  assert.match(res.stdout, /--ext <ext1,ext2,\.\.\.>/);
+  assert.match(res.stdout, /--since <YYYY-MM-DD\|ISO-8601>/);
+  assert.match(res.stdout, /--check-exists/);
 });
 
 test("all 19 kebab-case commands and snake_case aliases are accepted by the CLI", async () => {
@@ -703,6 +1069,28 @@ test("dispatch parity: get_due_items, sweep_due_text, get_timetable, diff_tasks,
   assert.equal(calls[0][0], "search_materials");
   assert.deepEqual(calls[0][1][0], { query: "notes", source: "all", course: "C1023" });
   assert.deepEqual(calls[0][1][1], { manifestPath: "/manifest.json", courseMapPath: "/map.json" });
+
+  // search_materials: new limit/extensions/since/check_exists flags (CLI + args-file parity)
+  calls = [];
+  await dispatchMcpParityCommand({
+    command: "search-materials",
+    args: { query: "notes", extensions: ["pptx"], check_exists: false },
+    flags: {
+      limit: "5",
+      ext: "pdf, .TEX",
+      since: "2026-12-01",
+      "check-exists": true,
+    },
+    handlers: { searchMaterials: record("search_materials") },
+  });
+  assert.equal(calls[0][0], "search_materials");
+  assert.deepEqual(calls[0][1][0], {
+    query: "notes",
+    limit: 5,
+    extensions: ["pdf", ".TEX"],
+    since: "2026-12-01",
+    check_exists: true,
+  });
 });
 
 test("dispatch parity: get_syllabus_info, search_syllabus, search_opac, get_opac_item", async () => {
@@ -1260,6 +1648,316 @@ test("CLI search-materials works with flags and --args-file - (stdin) against a 
   assert.equal(JSON.parse(res.stdout).count, 0);
 });
 
+test("CLI schema returns summary/details for all commands offline with strict argument errors", (t) => {
+  const dir = makeTmp(t);
+  const noNetwork = path.join(dir, "no-network.mjs");
+  fs.writeFileSync(noNetwork, 'globalThis.fetch = () => { throw new Error("network disabled"); };\n');
+  const runSchema = (args, opts = {}) =>
+    spawnSync(process.execPath, ["--import", noNetwork, CLI_PATH, "schema", ...args], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        HOME: dir,
+        UNIVERSITY_FETCH_CONFIG_DIR: path.join(dir, "config"),
+      },
+      ...opts,
+    });
+
+  let res = runSchema([]);
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  const summary = JSON.parse(res.stdout);
+  assert.equal(summary.ok, true);
+  assert.equal(summary.count, 29);
+  assert.equal(summary.mcp_tool_count, 19);
+  assert.equal(summary.cli_only_count, 10);
+  assert.equal(summary.commands.length, 29);
+  assert.equal(res.stdout.endsWith("\n"), true);
+  assert.equal(res.stdout.trim().includes("\n"), false, "default schema output must be compact JSON");
+  const commands = new Set(summary.commands.map((entry) => entry.command));
+  for (const [tool, command] of Object.entries(MCP_CLI_TOOL_MAP)) {
+    assert.ok(commands.has(command), `missing summary for ${command}`);
+    const entry = summary.commands.find((candidate) => candidate.command === command);
+    assert.equal(entry.mcp_tool, tool);
+    assert.deepEqual(entry.aliases, [tool]);
+    assert.equal(entry.supports_args_file, true);
+  }
+  for (const command of CLI_ONLY_COMMANDS) {
+    assert.ok(commands.has(command), `missing summary for CLI-only ${command}`);
+    const entry = summary.commands.find((candidate) => candidate.command === command);
+    assert.equal(entry.mcp_tool, null);
+    assert.deepEqual(entry.aliases, []);
+    assert.equal(entry.supports_args_file, false);
+  }
+
+  // --pretty before and after the target command
+  res = runSchema(["search-materials", "--pretty"]);
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  assert.match(res.stdout, /\n  "ok": true/);
+  assert.equal(JSON.parse(res.stdout).command.command, "search-materials");
+  res = runSchema(["--pretty", "search-materials"]);
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  assert.match(res.stdout, /\n  "ok": true/);
+  assert.equal(JSON.parse(res.stdout).command.command, "search-materials");
+
+  // Boolean flags only consume explicit boolean literals, never schema targets.
+  res = runSchema(["-p", "search_materials"]);
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  assert.match(res.stdout, /\n  "ok": true/);
+  assert.equal(JSON.parse(res.stdout).command.command, "search-materials");
+
+  res = runSchema(["--pretty", "unknown"]);
+  assert.equal(res.status, 1);
+  let booleanOrderingPayload = JSON.parse(res.stdout);
+  assert.equal(booleanOrderingPayload.ok, false);
+  assert.equal(booleanOrderingPayload.error.code, "UNKNOWN_COMMAND");
+  assert.match(booleanOrderingPayload.error.message, /unknown/);
+
+  res = runSchema(["--pretty=false", "search_materials"]);
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  assert.equal(JSON.parse(res.stdout).command.command, "search-materials");
+  assert.equal(res.stdout.trim().includes("\n"), false);
+
+  // snake_case alias matches canonical kebab-case detail
+  res = runSchema(["search_materials"]);
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  const snakeDetail = JSON.parse(res.stdout);
+  const kebabDetail = JSON.parse(runSchema(["search-materials"]).stdout);
+  assert.deepEqual(snakeDetail, kebabDetail);
+  assert.equal(snakeDetail.command.command, "search-materials");
+  assert.equal(snakeDetail.command.mcp_tool, "search_materials");
+  assert.equal(snakeDetail.command.supports_args_file, true);
+  assert.equal(snakeDetail.command.args_file_schema.required[0], "query");
+  assert.deepEqual(snakeDetail.command.input_schema, snakeDetail.command.args_file_schema);
+  assert.deepEqual(snakeDetail.command.property_to_flags.extensions, ["ext", "extensions"]);
+  assert.deepEqual(snakeDetail.command.property_to_flags.check_exists, ["check-exists"]);
+  for (const flag of [...CLI_COMMAND_FLAGS["search-materials"], "pretty", "help"]) {
+    assert.ok(snakeDetail.command.cli_flags.includes(flag), `missing schema cli flag ${flag}`);
+  }
+
+  // CLI-only commands: init/config/courses/doctor/schema and every CLI-only command
+  for (const command of ["init", "config", "courses", "doctor", "schema"]) {
+    res = runSchema([command]);
+    assert.equal(res.status, 0, `${command}: ${res.stderr || res.stdout}`);
+    const detail = JSON.parse(res.stdout).command;
+    assert.equal(detail.command, command);
+    assert.equal(detail.mcp_tool, null);
+    assert.equal(detail.supports_args_file, false);
+    assert.equal(detail.args_file_schema, null);
+    assert.deepEqual(detail.property_to_flags, {});
+    assert.deepEqual(detail.cli_flags, [
+      ...new Set([...(CLI_COMMAND_FLAGS[command] ?? []), "pretty", "help"]),
+    ]);
+    assert.equal(detail.input_schema.type, "object");
+    assert.ok(detail.input_schema.properties.flags);
+    assert.equal(detail.input_schema.properties.flags.properties.pretty.type, "boolean");
+  }
+  assert.deepEqual(
+    JSON.parse(runSchema(["config"]).stdout).command.subcommands,
+    ["path", "show", "set", "unset"]
+  );
+  assert.deepEqual(JSON.parse(runSchema(["courses"]).stdout).command.subcommands, ["init", "add"]);
+  for (const command of CLI_ONLY_COMMANDS) {
+    res = runSchema([command]);
+    assert.equal(res.status, 0, `${command}: ${res.stderr || res.stdout}`);
+    assert.equal(JSON.parse(res.stdout).command.mcp_tool, null);
+  }
+
+  // unknown command -> UNKNOWN_COMMAND + exit 1
+  res = runSchema(["unknown-cmd"]);
+  assert.equal(res.status, 1);
+  let payload = JSON.parse(res.stdout);
+  assert.equal(payload.ok, false);
+  assert.equal(payload.error.code, "UNKNOWN_COMMAND");
+
+  // extra positional -> INVALID_ARGUMENT + exit 1
+  res = runSchema(["a", "b"]);
+  assert.equal(res.status, 1);
+  payload = JSON.parse(res.stdout);
+  assert.equal(payload.ok, false);
+  assert.equal(payload.error.code, "INVALID_ARGUMENT");
+  assert.match(payload.error.message, /Unexpected positional/);
+
+  // unknown flags on schema -> INVALID_ARGUMENT + exit 1
+  for (const args of [["--bogus"], ["search-materials", "--limit", "1"], ["--args-file", "-"]]) {
+    res = runSchema(args, { input: "{}" });
+    assert.equal(res.status, 1, JSON.stringify(args));
+    payload = JSON.parse(res.stdout);
+    assert.equal(payload.ok, false);
+    assert.equal(payload.error.code, "INVALID_ARGUMENT", JSON.stringify(args));
+  }
+});
+
+test("CLI search-materials supports --limit, --ext/--extensions, --since, --check-exists, and args-file", (t) => {
+  const dir = makeTmp(t, "uf-search-cli-");
+  const manifestPath = path.join(dir, "manifest.json");
+  const realPdf = path.join(dir, "doc.pdf");
+  const realTex = path.join(dir, "doc.tex");
+  const missingPdf = path.join(dir, "doc-missing.pdf");
+  fs.writeFileSync(realPdf, "pdf");
+  fs.writeFileSync(realTex, "tex");
+  const entries = {
+    "site:C1023:new": {
+      item_id: "site:C1023:new",
+      source: "site",
+      course_code: "C1023",
+      course_name: "模擬講義入門",
+      title: "講義資料 新",
+      fetched_at: "2026-12-02T09:01:20.697Z",
+      artifacts: [
+        { name: "doc.pdf", path: realPdf },
+        { name: "doc.tex", path: realTex },
+        { name: "doc-missing.pdf", path: missingPdf },
+      ],
+    },
+    "site:C1023:old": {
+      item_id: "site:C1023:old",
+      source: "site",
+      course_code: "C1023",
+      course_name: "模擬講義入門",
+      title: "講義資料 旧",
+      fetched_at: "2026-11-01T00:00:00Z",
+      artifacts: [{ name: "doc-old.pdf", path: "/materials/doc-old.pdf" }],
+    },
+  };
+  fs.writeFileSync(manifestPath, JSON.stringify({ version: 1, entries }));
+  const base = ["search-materials", "--manifest", manifestPath, "--query", "講義資料"];
+
+  // --limit
+  let res = runCli([...base, "--limit", "2"]);
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  let payload = JSON.parse(res.stdout);
+  assert.equal(payload.ok, true);
+  assert.equal(payload.count, 2);
+  assert.equal(payload.total_count, 4);
+  assert.equal(payload.truncated, true);
+
+  // --ext / --extensions normalization
+  for (const extArgs of [["--ext", ".PDF"], ["--extensions", "pdf"], ["--ext", "pdf,tex"]]) {
+    res = runCli([...base, ...extArgs]);
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    payload = JSON.parse(res.stdout);
+    assert.equal(payload.ok, true);
+    if (extArgs[1] === "pdf,tex") {
+      assert.equal(payload.total_count, 4);
+    } else {
+      assert.equal(payload.results.every((row) => row.file_name.toLowerCase().endsWith(".pdf")), true);
+      assert.equal(payload.total_count, 3);
+    }
+  }
+
+  // --since Tokyo date boundary excludes old entry
+  res = runCli([...base, "--since", "2026-12-02"]);
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  payload = JSON.parse(res.stdout);
+  assert.equal(payload.ok, true);
+  assert.equal(payload.total_count, 3);
+  assert.ok(payload.results.every((row) => row.item_id === "site:C1023:new"));
+  assert.equal("missing_count" in payload, false);
+
+  // ISO since with timezone
+  res = runCli([...base, "--since", "2026-12-02T09:01:20Z"]);
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  assert.equal(JSON.parse(res.stdout).total_count, 3);
+
+  // --check-exists
+  res = runCli([...base, "--since", "2026-12-02", "--check-exists"]);
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  payload = JSON.parse(res.stdout);
+  assert.equal(payload.ok, true);
+  assert.equal(payload.count, 3);
+  assert.equal(payload.total_count, 3);
+  assert.equal(payload.missing_count, 1);
+  const byPath = new Map(payload.results.map((row) => [row.path, row]));
+  assert.equal(byPath.get(realPdf).exists, true);
+  assert.equal(byPath.get(realTex).exists, true);
+  assert.equal(byPath.get(missingPdf).exists, false);
+
+  // combined flags + --pretty
+  res = runCli([
+    ...base,
+    "--limit", "1",
+    "--ext", "pdf",
+    "--since", "2026-12-02",
+    "--check-exists",
+    "--pretty",
+  ]);
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  assert.match(res.stdout, /\n  "ok": true/);
+  payload = JSON.parse(res.stdout);
+  assert.equal(payload.count, 1);
+  assert.equal(payload.total_count, 2);
+  assert.equal(payload.truncated, true);
+  assert.equal(payload.missing_count, payload.results[0].exists ? 0 : 1);
+
+  // --args-file - with all four new args
+  res = runCli(["search-materials", "--manifest", manifestPath, "--args-file", "-"], {
+    input: JSON.stringify({
+      query: "講義資料",
+      limit: 10,
+      extensions: ["pdf"],
+      since: "2026-12-02",
+      check_exists: true,
+    }),
+  });
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  payload = JSON.parse(res.stdout);
+  assert.equal(payload.ok, true);
+  assert.equal(payload.count, 2);
+  assert.equal(payload.total_count, 2);
+  assert.equal(payload.truncated, false);
+  assert.equal(payload.missing_count, 1);
+
+  // explicit CLI flag overrides args-file
+  res = runCli(["search-materials", "--manifest", manifestPath, "--args-file", "-", "--limit", "1"], {
+    input: JSON.stringify({ query: "講義資料", limit: 10 }),
+  });
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  payload = JSON.parse(res.stdout);
+  assert.equal(payload.count, 1);
+  assert.equal(payload.total_count, 4);
+  assert.equal(payload.truncated, true);
+
+  // invalid CLI flags
+  const invalidCases = [
+    { args: [...base, "--limit", "0"], pattern: /limit/ },
+    { args: [...base, "--limit", "501"], pattern: /limit/ },
+    { args: [...base, "--limit", "1.5"], pattern: /limit/ },
+    { args: [...base, "--limit", "abc"], pattern: /limit/ },
+    { args: [...base, "--ext", "pdf,,tex"], pattern: /non-empty extensions/ },
+    { args: [...base, "--ext", ",pdf"], pattern: /non-empty extensions/ },
+    { args: [...base, "--ext", "pdf,"], pattern: /non-empty extensions/ },
+    { args: [...base, "--ext", "pdf", "--extensions", "tex"], pattern: /Conflicting values/ },
+    { args: [...base, "--ext", "../pdf"], pattern: /extension/i },
+    { args: [...base, "--since", "2026-02-30"], pattern: /since/ },
+    { args: [...base, "--since", "2026/12/01"], pattern: /since/ },
+    { args: [...base, "--since", "2026-12-02T00:00:00"], pattern: /since/ },
+    { args: [...base, "--check-exists=maybe"], pattern: /check-exists/ },
+  ];
+  for (const { args, pattern } of invalidCases) {
+    res = runCli(args);
+    assert.equal(res.status, 1, JSON.stringify(args));
+    payload = JSON.parse(res.stdout);
+    assert.equal(payload.ok, false, JSON.stringify(args));
+    assert.equal(payload.error.code, "INVALID_ARGUMENT", JSON.stringify(args));
+    assert.match(payload.error.message, pattern, JSON.stringify(args));
+  }
+
+  // invalid args-file types match MCP strict validation
+  for (const argsFile of [
+    { query: "講義資料", limit: "2" },
+    { query: "講義資料", extensions: [] },
+    { query: "講義資料", since: "2026-02-30" },
+    { query: "講義資料", check_exists: "true" },
+  ]) {
+    res = runCli(["search-materials", "--manifest", manifestPath, "--args-file", "-"], {
+      input: JSON.stringify(argsFile),
+    });
+    assert.equal(res.status, 1, JSON.stringify(argsFile));
+    payload = JSON.parse(res.stdout);
+    assert.equal(payload.error.code, "INVALID_ARGUMENT", JSON.stringify(argsFile));
+  }
+});
+
 test("CLI search-opac rejects unsafe or credential-bearing queries with structured INVALID_ARGUMENT", (t) => {
   for (const query of ["https://example.test/secret-path", "password=not-a-real-password"]) {
     const res = runCli(["search-opac", "--query", query]);
@@ -1675,4 +2373,98 @@ test("CLI rejects out-of-range concurrency, --input/--args-file conflicts, and u
   payload = JSON.parse(res.stdout);
   assert.equal(payload.ok, false);
   assert.equal(payload.error.code, "INVALID_ARGUMENT");
+});
+
+test("R2-M1: schema positional targets, whitespace boolean literals, and positional rejection on all 19 MCP commands", (t) => {
+  // schema accepts one positional target while -p/--pretty do not consume it
+  let res = runCli(["schema", "-p", "search_materials"]);
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  assert.match(res.stdout, /\n  "ok": true/);
+  assert.equal(JSON.parse(res.stdout).command.command, "search-materials");
+
+  res = runCli(["schema", "--pretty", "unknown"]);
+  assert.equal(res.status, 1);
+  let payload = JSON.parse(res.stdout);
+  assert.equal(payload.ok, false);
+  assert.equal(payload.error.code, "UNKNOWN_COMMAND");
+  assert.match(payload.error.message, /unknown/);
+
+  // Invalid boolean literal must not silently enable --force; it becomes an
+  // unexpected positional argument on the MCP-equivalent command.
+  res = runCli(["fetch-items", "--force", "flase"]);
+  assert.equal(res.status, 1);
+  payload = JSON.parse(res.stdout);
+  assert.equal(payload.ok, false);
+  assert.equal(payload.error.code, "INVALID_ARGUMENT");
+  assert.match(payload.error.message, /Unexpected positional argument "flase"/);
+
+  // Every MCP-equivalent command rejects unexpected positional arguments.
+  for (const command of Object.values(MCP_CLI_TOOL_MAP)) {
+    res = runCli([command, "--args-file", "-", "unexpected-positional"], { input: "{}" });
+    assert.equal(res.status, 1, command);
+    payload = JSON.parse(res.stdout);
+    assert.equal(payload.ok, false, command);
+    assert.equal(payload.error.code, "INVALID_ARGUMENT", command);
+    assert.match(payload.error.message, /Unexpected positional/, command);
+  }
+
+  // Trimmed boolean literals are consumed and parsed correctly.
+  const dir = makeTmp(t, "uf-boolean-ws-");
+  const indexUrl = new URL("../src/index.mjs", import.meta.url).href;
+  const loaderCode = `
+    export async function resolve(specifier, context, nextResolve) {
+      if (specifier === "../src/index.mjs" && context.parentURL.endsWith("/bin/university-fetch.mjs")) {
+        return { url: "data:text/javascript,mock-r2-m1", shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    }
+    export async function load(url, context, nextLoad) {
+      if (url === "data:text/javascript,mock-r2-m1") {
+        return {
+          format: "module",
+          shortCircuit: true,
+          source: \`
+            export * from ${JSON.stringify(indexUrl)};
+            export async function fetchItems(opts) {
+              return { ok: true, cmd: "fetch-items", force: opts.force, warnings: [] };
+            }
+            export async function closeMoodleVpnSession() {}
+          \`
+        };
+      }
+      return nextLoad(url, context);
+    }
+  `;
+  const preload = `data:text/javascript,${encodeURIComponent(
+    `import { register } from "node:module"; register("data:text/javascript,${encodeURIComponent(loaderCode)}");`
+  )}`;
+  const inputPath = path.join(dir, "in.json");
+  fs.writeFileSync(inputPath, "[]");
+  const run = (args) =>
+    spawnSync(process.execPath, ["--import", preload, CLI_PATH, ...args], {
+      encoding: "utf8",
+      env: { ...process.env, HOME: dir },
+    });
+
+  res = run(["fetch-items", "--input", inputPath, "--force", " false "]);
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  assert.equal(JSON.parse(res.stdout).force, false);
+
+  res = run(["fetch-items", "--input", inputPath, "--force", " true "]);
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  assert.equal(JSON.parse(res.stdout).force, true);
+});
+
+test("R2-L3: auth-set username schema pattern matches runtime validation", () => {
+  const authSet = describeCliSchemaCommand("auth-set");
+  const pattern = authSet.input_schema.properties.flags.properties.username.pattern;
+  assert.equal(typeof pattern, "string");
+  const regex = new RegExp(pattern);
+
+  for (const valid of ["student01", "  student-01  "]) {
+    assert.equal(regex.test(valid), true, `expected valid: ${JSON.stringify(valid)}`);
+  }
+  for (const invalid of ["  -x", "\u3000-x", "-x", "a\u0001b", "   ", ""]) {
+    assert.equal(regex.test(invalid), false, `expected invalid: ${JSON.stringify(invalid)}`);
+  }
 });

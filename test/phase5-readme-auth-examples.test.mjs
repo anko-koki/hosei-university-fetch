@@ -419,6 +419,171 @@ test("P5R3-F6: all bash code blocks in README pass bash -n", () => {
   }
 });
 
+function collectReadmeVariants() {
+  const variants = [];
+  for (const name of ["README.public.md", "README.md"]) {
+    const filePath = path.join(REPO_ROOT, name);
+    if (fs.existsSync(filePath)) {
+      variants.push({ label: name, path: filePath, text: fs.readFileSync(filePath, "utf8") });
+    }
+  }
+  assert.ok(variants.length > 0, "Expected README.public.md (source repo) or README.md (snapshot)");
+  return variants;
+}
+
+test("README architecture: documents 19 tools / 7 domains, local per-user execution, and read-only exceptions", () => {
+  for (const { label, text } of collectReadmeVariants()) {
+    assert.match(text, /全 19 ツール・7 系統/, `${label} must state all 19 tools / 7 domains`);
+    for (const domain of [
+      "認証・環境状態",
+      "LMS 科目・資料取得",
+      "締切・タスク差分",
+      "時間割・シラバス",
+      "図書館 OPAC",
+      "学部お知らせ",
+      "Hoppii ポータル",
+    ]) {
+      assert.ok(text.includes(domain), `${label} must document the 7-domain category "${domain}"`);
+    }
+    for (const [tool] of CLI_MCP_PARITY) {
+      assert.ok(text.includes(`\`${tool}\``), `${label} must document MCP tool ${tool}`);
+    }
+    assert.match(
+      text,
+      /各利用者が自分の(?:法政大学)?アカウント/,
+      `${label} must document per-user local account execution`
+    );
+    assert.match(text, /ローカル端末/, `${label} must document local-machine execution`);
+    assert.match(
+      text,
+      /共有サーバーや代理収集サービス/,
+      `${label} must state that shared-server / proxy-collection operation is out of scope`
+    );
+    assert.match(text, /読み取り専用/);
+    assert.match(text, /例外 3 点/, `${label} must document the 3 explicit exceptions`);
+    for (const exception of ["fetch_items", "get_course_updates", "get_hoppii_item"]) {
+      assert.ok(text.includes(exception), `${label} must document exception ${exception}`);
+    }
+    assert.match(text, /既読化/);
+  }
+});
+
+test("README CLI self-discovery: documents university-fetch schema and schema <command>", () => {
+  for (const { label, text } of collectReadmeVariants()) {
+    assert.match(text, /university-fetch schema\b/, `${label} must document university-fetch schema`);
+    assert.ok(
+      text.includes("university-fetch schema <command>"),
+      `${label} must document university-fetch schema <command>`
+    );
+    assert.ok(
+      text.includes("university-fetch schema search-materials --pretty"),
+      `${label} must include a schema search-materials example`
+    );
+    assert.ok(
+      text.includes("university-fetch schema search_materials --pretty"),
+      `${label} must include a schema snake_case alias example`
+    );
+    for (const command of [
+      "init",
+      "doctor",
+      "config",
+      "courses",
+      "login",
+      "browser-stop",
+      "auth-set",
+      "auth-clear",
+    ]) {
+      assert.ok(
+        text.includes(`\`${command}\``),
+        `${label} must list CLI-only command ${command} in schema documentation`
+      );
+    }
+    assert.match(text, /機械可読 JSON/, `${label} must describe schema output as machine-readable JSON`);
+    assert.match(
+      text,
+      /MCP サーバーを起動せず/,
+      `${label} must highlight MCP-less self-discovery for Codex / CLI agents`
+    );
+    assert.match(text, /Codex/, `${label} must mention Codex`);
+  }
+});
+
+test("README search-materials: documents limit/ext/since/check-exists options, --ext normalization, and metadata-only scope", () => {
+  for (const { label, text } of collectReadmeVariants()) {
+    for (const required of [
+      "--limit <1..500>",
+      "--ext <ext1,ext2,...>",
+      "--extensions",
+      "--since <YYYY-MM-DD",
+      "--check-exists",
+      "--ext pdf,pptx",
+      "--ext .PDF",
+      "total_count",
+      "truncated",
+      "missing_count",
+      "exists: true/false",
+      "`limit`",
+      "`extensions`",
+      "`since`",
+      "`check_exists`",
+    ]) {
+      assert.ok(text.includes(required), `${label} must document search-materials token ${required}`);
+    }
+    assert.ok(text.includes("先頭の `.`"), `${label} must document leading-dot normalization for --ext`);
+    assert.match(text, /大文字小文字を無視/, `${label} must document case-insensitive --ext`);
+    assert.match(text, /manifest\.json/, `${label} must reference the local fetch ledger manifest.json`);
+    assert.match(text, /ローカル取得台帳/, `${label} must describe the local fetch ledger`);
+    assert.match(text, /メタデータ/, `${label} must state search-materials searches metadata`);
+    assert.match(
+      text,
+      /PDF や文書内の本文（フルテキスト）は検索しません/,
+      `${label} must explicitly state that PDF/document full text is not searched`
+    );
+  }
+});
+
+test("README Gmail note: documents external AI-client Gmail extension / connector pairing", () => {
+  for (const { label, text } of collectReadmeVariants()) {
+    assert.match(text, /Gmail/, `${label} must include the Gmail integration note`);
+    assert.match(text, /意図的に[^\n]*組み込んでいません/, `${label} must state Gmail is intentionally not built in`);
+    assert.match(text, /Gmail 拡張 \/ コネクタ/, `${label} must point to the AI client's Gmail extension / connector`);
+    assert.match(text, /AI クライアント側/, `${label} must scope Gmail pairing to the AI client side`);
+  }
+});
+
+test("README freshness: no stale tool counts / MCP-only claims and every bash block passes /bin/bash -n (Bash 3.2)", () => {
+  const stalePatterns = [
+    ["stale MCP-only claim", /MCP ツール専用|CLI コマンドなし|CLI 未提供|CLI サブコマンドはありません|CLI サブコマンドなし/],
+    ["stale MCP-required claim", /MCP サーバーが必須|MCP が必須|MCP のみで(?:利用|動作)|MCP ツールのみ/],
+    ["stale historical MCP-only wording", /従来は MCP ツールのみ/],
+    ["stale unconditional login wording", /初回ログインは必ず CLI/],
+    ["stale tool count", /(?:17|18|20|21)\s*(?:個|件)の MCP ツール|MCP 全 (?:17|18|20|21) /],
+    ["stale domain count", /(?:6|8)\s*系統/],
+    ["stale bundled VPN helper path", /vpn-helper-linux/],
+    ["stale Node.js >= 22 minimum", /Node\.js >= 22(?![.0-9])/],
+    ["stale Swift binary requirement", /\/usr\/bin\/swift/],
+  ];
+  for (const { label, path: readmePath, text } of collectReadmeVariants()) {
+    for (const [reason, pattern] of stalePatterns) {
+      assert.doesNotMatch(text, pattern, `${label} contains ${reason}: ${pattern}`);
+    }
+    const blocks = extractFencedCodeBlocks(text, "bash");
+    assert.ok(blocks.length > 0, `${label} must contain bash code blocks`);
+    const shells = ["bash"];
+    if (fs.existsSync("/bin/bash")) shells.push("/bin/bash");
+    for (const shell of shells) {
+      for (const block of blocks) {
+        const result = spawnSync(shell, ["-n"], { input: block.code, encoding: "utf8" });
+        assert.equal(
+          result.status,
+          0,
+          `${shell} -n failed for ${label} bash block starting at line ${block.startLine} (${readmePath}): ${result.stderr}`
+        );
+      }
+    }
+  }
+});
+
 test("P5R5-F10: README pipes resolve-items into fetch-items --input - without predictable /tmp JSON files", () => {
   const blocks = extractFencedCodeBlocks(readmeText, "bash");
   const fetchBlocks = blocks.filter((block) =>

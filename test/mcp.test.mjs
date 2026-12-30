@@ -88,6 +88,26 @@ test("MCP tools/list exposes exactly the 19 non-interactive tools and excludes l
 
   const searchTool = res.result.tools.find(tool => tool.name === "search_materials");
   assert.deepEqual(searchTool.inputSchema.required, ["query"]);
+  assert.deepEqual(Object.keys(searchTool.inputSchema.properties), [
+    "query", "source", "course", "limit", "extensions", "since", "check_exists",
+  ]);
+  assert.equal(searchTool.inputSchema.properties.limit.type, "integer");
+  assert.equal(searchTool.inputSchema.properties.limit.minimum, 1);
+  assert.equal(searchTool.inputSchema.properties.limit.maximum, 500);
+  assert.equal(searchTool.inputSchema.properties.extensions.type, "array");
+  assert.equal(searchTool.inputSchema.properties.extensions.minItems, 1);
+  assert.deepEqual(searchTool.inputSchema.properties.extensions.items, {
+    type: "string", minLength: 1,
+  });
+  assert.equal(searchTool.inputSchema.properties.since.type, "string");
+  assert.equal(searchTool.inputSchema.properties.check_exists.type, "boolean");
+  assert.equal(searchTool.inputSchema.properties.check_exists.default, false);
+  assert.match(searchTool.description, /metadata-only/i);
+  assert.match(searchTool.description, /local file path/i);
+  assert.match(searchTool.description, /comma-separated/i);
+  assert.match(searchTool.description, /YYYY-MM-DD/);
+  assert.match(searchTool.description, /ISO-8601/);
+  assert.match(searchTool.description, /check_exists/);
   assert.equal(searchTool.annotations.readOnlyHint, true);
   assert.equal(searchTool.annotations.openWorldHint, false);
 
@@ -521,4 +541,47 @@ test("W1-F5: enforceHeadedFalse clamps headed for non-core browser tools too", a
   assert.equal(result.ok, true);
   assert.ok(seen, "handler must be invoked");
   assert.equal(seen.headed, false);
+});
+
+test("search_materials MCP forwards limit/extensions/since/check_exists without coercing invalid types", async () => {
+  const calls = [];
+  const handler = (...args) => {
+    calls.push(args);
+    return { ok: true, count: 0, total_count: 0, truncated: false, results: [] };
+  };
+  const valid = {
+    query: "x",
+    limit: 2,
+    extensions: [".PDF", "tex"],
+    since: "2026-12-01",
+    check_exists: true,
+  };
+  let result = await executeValidatedMcpTool("search_materials", valid, {
+    handlers: { searchMaterials: handler },
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual(calls[0], [valid]);
+
+  for (const bad of [
+    { query: "x", limit: "2" },
+    { query: "x", extensions: "pdf" },
+    { query: "x", since: 123 },
+    { query: "x", check_exists: "true" },
+  ]) {
+    calls.length = 0;
+    await executeValidatedMcpTool("search_materials", bad, {
+      handlers: { searchMaterials: handler },
+    });
+    assert.deepEqual(calls[0], [bad]);
+  }
+
+  calls.length = 0;
+  await executeValidatedMcpTool("search_materials", { query: "x", limit: 1 }, {
+    handlers: { searchMaterials: handler },
+    contextOverrides: { manifestPath: "/manifest.json", courseMapPath: "/map.json" },
+  });
+  assert.deepEqual(calls[0], [
+    { query: "x", limit: 1 },
+    { manifestPath: "/manifest.json", courseMapPath: "/map.json" },
+  ]);
 });

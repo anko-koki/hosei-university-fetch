@@ -10,7 +10,9 @@ import { runCoursesAdd, runCoursesInit } from "../src/cli/courses-cmd.mjs";
 import fs from "node:fs";
 import {
   MCP_CLI_TOOL_MAP,
-  KNOWN_MCP_COMMANDS,
+  CLI_COMMAND_FLAGS,
+  listCliSchemaCommands,
+  describeCliSchemaCommand,
   resolveMcpCommand,
   readArgsFile,
   readStringFlag,
@@ -79,18 +81,6 @@ const CLI_HANDLERS = {
   getHoppiiItem,
 };
 
-const POSITIONAL_REJECTING_MCP_TOOLS = new Set([
-  "get_syllabus_info",
-  "search_syllabus",
-  "search_opac",
-  "get_opac_item",
-  "list_faculty_news",
-  "get_faculty_news_item",
-  "search_materials",
-  "list_hoppii_items",
-  "get_hoppii_item",
-]);
-
 const BOOLEAN_FLAGS = new Set([
   "pretty",
   "headed",
@@ -105,6 +95,7 @@ const BOOLEAN_FLAGS = new Set([
   "no-loan-status",
   "yes",
   "create-base-dir",
+  "check-exists",
 ]);
 
 const SHORT_FLAGS = new Map([
@@ -112,18 +103,7 @@ const SHORT_FLAGS = new Map([
   ["-h", "help"],
 ]);
 
-const KNOWN_COMMANDS = new Set([
-  "help",
-  "init",
-  "doctor",
-  "config",
-  "courses",
-  "login",
-  "browser-stop",
-  "auth-set",
-  "auth-clear",
-  ...KNOWN_MCP_COMMANDS,
-]);
+const BOOLEAN_LITERAL_RE = /^(?:true|false|1|0)$/i;
 
 function parseArgs(argv) {
   const positional = [];
@@ -143,13 +123,11 @@ function parseArgs(argv) {
     if (SHORT_FLAGS.has(arg)) {
       const key = SHORT_FLAGS.get(arg);
       const next = argv[i + 1];
-      const nextIsFlag = next === undefined || next.startsWith("--") || SHORT_FLAGS.has(next);
-      const nextIsCommand = positional.length === 0 && KNOWN_COMMANDS.has(next);
-      if (nextIsFlag || nextIsCommand) {
-        flags[key] = true;
-      } else {
+      if (next !== undefined && BOOLEAN_LITERAL_RE.test(next.trim())) {
         flags[key] = next;
         i++;
+      } else {
+        flags[key] = true;
       }
     } else if (arg.startsWith("--")) {
       const eqIdx = arg.indexOf("=");
@@ -158,13 +136,23 @@ function parseArgs(argv) {
       } else {
         const key = arg.slice(2);
         const next = argv[i + 1];
-        const nextIsFlag = next === undefined || next.startsWith("--") || SHORT_FLAGS.has(next);
-        const nextIsCommand = BOOLEAN_FLAGS.has(key) && positional.length === 0 && KNOWN_COMMANDS.has(next);
-        if (nextIsFlag || nextIsCommand) {
-          flags[key] = true;
+        if (BOOLEAN_FLAGS.has(key)) {
+          // Known boolean flags only consume an explicit boolean literal;
+          // everything else remains a positional argument (e.g. schema targets).
+          if (next !== undefined && BOOLEAN_LITERAL_RE.test(next.trim())) {
+            flags[key] = next;
+            i++;
+          } else {
+            flags[key] = true;
+          }
         } else {
-          flags[key] = next;
-          i++;
+          const nextIsFlag = next === undefined || next.startsWith("--") || SHORT_FLAGS.has(next);
+          if (nextIsFlag) {
+            flags[key] = true;
+          } else {
+            flags[key] = next;
+            i++;
+          }
         }
       }
     } else if (arg.startsWith("-") && arg !== "-") {
@@ -203,47 +191,11 @@ function assertAllowedFlags(flags, allowed, command) {
 }
 
 const browserFlags = ["profile-dir", "browser-port"];
-const operationalFlags = [...browserFlags, "headed"];
-const courseFlags = [...operationalFlags, "vpn-mode", "course-sites"];
-const itemFlags = [...courseFlags, "course-map", "manifest"];
-const queryFlags = [...itemFlags, "source", "course"];
-const dueFlags = [...queryFlags, "from", "to", "days", "year", "term"];
-const hoppiiFlags = [...operationalFlags, "source", "folder", "range", "scope", "message-folder", "message-range", "bulletin-scope", "max-pages", "refresh", "cache-dir"];
-const commandFlags = {
-  help: [],
-  init: ["faculty-code", "base-dir", "backend", "vpn-mode", "yes", "create-base-dir"],
-  doctor: [...browserFlags, "vpn-mode", "backend", "course-map", "manifest", "timetable"],
-  config: [],
-  courses: [...browserFlags, "source", "base-dir", "course-map", "headed", "vpn-mode", "code", "folder", "moodle-id", "webclass-code", "alias"],
-  login: [...browserFlags, "source", "vpn-mode"],
-  "browser-stop": browserFlags,
-  "auth-status": ["backend", "args-file"],
-  "auth-set": ["source", "username", "backend"],
-  "auth-clear": ["source", "backend"],
-  "list-courses": [...courseFlags, "source", "args-file"],
-  "list-items": [...queryFlags, "args-file"],
-  "resolve-items": [...queryFlags, "items", "item-ids", "all", "concurrency", "args-file"],
-  "fetch-items": [...itemFlags, "input", "dest-root", "actor", "include-bundles", "force", "concurrency", "args-file"],
-  "get-course-updates": [...queryFlags, "args-file"],
-  "get-due-items": [...dueFlags, "no-body", "include-body", "args-file"],
-  "sweep-due-text": [...dueFlags, "args-file"],
-  "diff-tasks": [...dueFlags, "input", "args-file"],
-  "get-timetable": [...operationalFlags, "date", "course-map", "timetable", "faculty-code", "cache-dir", "args-file"],
-  "get-syllabus-info": [...operationalFlags, "course", "year", "term", "faculty-code", "syllabus-id", "course-map", "cache-dir", "vpn-mode", "args-file"],
-  "search-syllabus": ["query", "faculty", "year", "term", "cache-dir", "args-file"],
-  "search-opac": ["query", "title", "author", "publisher", "isbn", "issn", "subject", "call-number", "ncid", "library", "material-type", "year-from", "year-to", "sort", "page", "per-page", "cache-dir", "args-file"],
-  "get-opac-item": ["bibid", "record-type", "include-loan-status", "no-loan-status", "cache-dir", "args-file"],
-  "list-faculty-news": ["faculty", "year", "audience", "source", "max-items", "refresh", "cache-dir", "args-file"],
-  "get-faculty-news-item": ["faculty", "source", "item-id", "item_id", "year", "refresh", "cache-dir", "args-file"],
-  "search-materials": ["query", "source", "course", "manifest", "course-map", "args-file"],
-  "list-hoppii-items": [...hoppiiFlags, "year", "args-file"],
-  "get-hoppii-item": [...hoppiiFlags, "item-id", "item_id", "args-file"],
-};
 
 function configurationOverrides(flags, command) {
   const name = command.replaceAll("_", "-") || "help";
-  if (Object.hasOwn(commandFlags, name)) {
-    assertAllowedFlags(flags, new Set(["help", "pretty", ...commandFlags[name]]), command);
+  if (Object.hasOwn(CLI_COMMAND_FLAGS, name)) {
+    assertAllowedFlags(flags, new Set(["help", "pretty", ...CLI_COMMAND_FLAGS[name]]), command);
   }
   const options = {};
   for (const [flag, key] of Object.entries({
@@ -302,6 +254,7 @@ function usageText() {
     ...aliasLines,
     "",
     "Usage:",
+    "  university-fetch schema [command] [--pretty]  (offline JSON schema for all MCP-equivalent and CLI-only commands)",
     "  university-fetch init [--faculty-code <code>] [--base-dir <dir>] [--backend <backend>] [--vpn-mode <mode>] [--yes] [--create-base-dir] [--pretty]",
     "  university-fetch doctor [--vpn-mode <mode>] [--backend <backend>] [--course-map <path>] [--timetable <path>] [--manifest <path>] [--profile-dir <dir>] [--browser-port <port>] [--pretty]",
     "  university-fetch config <path|show> [--pretty]",
@@ -327,7 +280,7 @@ function usageText() {
     "  university-fetch get-opac-item --bibid <id> [--record-type <book|serial>] [--include-loan-status | --no-loan-status] [--cache-dir <dir>] [--args-file <path|->] [--pretty]",
     "  university-fetch list-faculty-news --faculty <faculty> [--year <YYYY>] [--audience <all|students>] [--source <source>] [--max-items <N>] [--refresh] [--cache-dir <dir>] [--args-file <path|->] [--pretty]",
     "  university-fetch get-faculty-news-item --faculty <faculty> --source <source> (--item-id <id> | --item_id <id>) [--year <YYYY>] [--refresh] [--cache-dir <dir>] [--args-file <path|->] [--pretty]",
-    "  university-fetch search-materials --query <text> [--source <webclass|moodle|site|all>] [--course <course>] [--manifest <path>] [--course-map <path>] [--args-file <path|->] [--pretty]",
+    "  university-fetch search-materials --query <text> [--source <webclass|moodle|site|all>] [--course <course>] [--limit <1..500>] [--ext <ext1,ext2,...>] [--extensions <ext1,ext2,...>] [--since <YYYY-MM-DD|ISO-8601>] [--check-exists] [--manifest <path>] [--course-map <path>] [--args-file <path|->] [--pretty]",
     "  university-fetch get-course-updates [--source <webclass|moodle|site|all>] [--course <code|name>] [--args-file <path|->] [--pretty]",
     "  university-fetch list-hoppii-items [--source <all|messages|bulletin>] [--folder|--message-folder <inbox|sent|trash_inbox|trash_sent|draft>] [--range|--message-range <all|3months|6months>] [--scope|--bulletin-scope <active|history|saved>] [--year <YYYY>] [--max-pages <N>] [--refresh] [--args-file <path|->] [--pretty]",
     "  university-fetch get-hoppii-item --item-id <hoppii:msg:ID|hoppii:bulletin:ID> [--source <messages|bulletin>] [--folder|--message-folder <folder>] [--range|--message-range <range>] [--scope|--bulletin-scope <scope>] [--max-pages <N>] [--refresh] [--args-file <path|->] [--pretty]  (note: marks unread Hoppii items as read on the server)",
@@ -347,6 +300,10 @@ function usageText() {
     "  --no-body               Skip deadline body sweep for get-due-items",
     "  --include-loan-status   Fetch live OPAC loan status for physical holdings (default: true)",
     "  --no-loan-status        Skip live OPAC loan status lookup",
+    "  --limit <1..500>        Maximum number of search-materials results (total_count and truncated are always reported)",
+    "  --ext <ext1,ext2,...>   Filter search-materials by file extension (comma-separated; alias --extensions; case-insensitive, optional leading dot)",
+    "  --since <date|iso>      Only include search-materials fetched at/after YYYY-MM-DD (JST midnight) or ISO-8601 timestamp with timezone",
+    "  --check-exists          Stat returned search-materials files; adds exists per result and missing_count",
     "  --vpn-mode <mode>       external | helper | disabled for login and course operations",
     "  --course-sites <path>   Course site allowlist for course operations",
     "  --timetable <path>      Timetable JSON for get-timetable / doctor",
@@ -420,7 +377,7 @@ async function main() {
     const resolvedMcpCommand = resolveMcpCommand(command);
     if (resolvedMcpCommand) {
       const { tool } = resolvedMcpCommand;
-      if (POSITIONAL_REJECTING_MCP_TOOLS.has(tool) && positional.length > 0) {
+      if (positional.length > 0) {
         throw new UniversityFetchError(
           "INVALID_ARGUMENT",
           `Unexpected positional argument "${positional[0]}" for "${command}".`
@@ -524,7 +481,26 @@ async function main() {
       exitCode = computeMcpCliExitCode(tool, result);
       return;
     }
-    if (command === "init") {
+    if (command === "schema") {
+      if (positional.length > 1) {
+        throw new UniversityFetchError(
+          "INVALID_ARGUMENT",
+          `Unexpected positional argument "${positional[1]}" for "schema".`
+        );
+      }
+      if (positional.length === 0) {
+        const commands = listCliSchemaCommands();
+        result = {
+          ok: true,
+          count: commands.length,
+          mcp_tool_count: commands.filter((entry) => entry.mcp_tool !== null).length,
+          cli_only_count: commands.filter((entry) => entry.mcp_tool === null).length,
+          commands,
+        };
+      } else {
+        result = { ok: true, command: describeCliSchemaCommand(positional[0]) };
+      }
+    } else if (command === "init") {
       if (positional.length > 0) {
         throw new UniversityFetchError("INVALID_ARGUMENT", `Unexpected positional argument "${positional[0]}" for "init".`);
       }

@@ -163,11 +163,20 @@ const crossReadTools = [
       },
     }, ["notion_tasks"]),
   readOnlyTool("search_materials",
-    "Search titles and filenames across previously fetched materials in the local manifest. Returns one result per matching file with its absolute local file path. No LMS or network access.",
+    "Search titles and filenames across previously fetched materials in the local manifest (metadata-only ledger search; no LMS, network, or file content access). Returns one result per matching file with its absolute local file path, plus total_count and truncated. Supports limit (1-500), case-insensitive extensions (JSON array; the CLI --ext/--extensions flags accept comma-separated values and normalize an optional leading dot), since (strict YYYY-MM-DD treated as Asia/Tokyo midnight, or strict ISO-8601 timestamp with timezone), and check_exists (stat each returned file to add exists and missing_count without failing on missing/unreadable paths).",
     {
       query: { type: "string", minLength: 1, description: "Partial title or filename. Ignores width, whitespace, and case." },
       source: dueProperties.source,
       course: { type: "string", minLength: 1, description: "Exact course code or name after normalization." },
+      limit: { type: "integer", minimum: 1, maximum: 500, description: "Maximum number of results to return (1-500). total_count and truncated are always reported." },
+      extensions: {
+        type: "array",
+        items: { type: "string", minLength: 1 },
+        minItems: 1,
+        description: "Only match files with these extensions (array of strings; trimmed, optional leading dot, case-insensitive; e.g. [\"pdf\", \"tex\"]). CLI --ext/--extensions accepts comma-separated values.",
+      },
+      since: { type: "string", minLength: 1, description: "Only include files fetched at or after this time: strict YYYY-MM-DD (start of day in Asia/Tokyo) or strict ISO-8601 timestamp with timezone (Z or ±HH:MM)." },
+      check_exists: { type: "boolean", default: false, description: "When true, stat each returned local file and add exists per result plus missing_count. Missing, directory, broken-symlink, or unreadable paths report exists=false without failing the search." },
     }, ["query"], false),
   {
     name: "get_course_updates",

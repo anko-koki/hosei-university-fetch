@@ -2,32 +2,48 @@
 
 # university-fetch
 
-法政大学向け・読み取り専用の講義資料・学務情報取得ツール（CLI + 標準 MCP stdio サーバー）。
-Antigravity / Codex / Claude Desktop など特定の AI 製品に依存せず、構造化 JSON または MCP ツールとして利用できます。
+法政大学向け・読み取り専用の講義資料・学務情報取得ツール（**CLI / MCP 両対応**）。
+Antigravity / Codex / Claude Desktop など特定の AI 製品に依存せず、構造化 JSON（CLI）または標準 MCP stdio サーバー（`university-fetch-mcp`）として利用できます。
+Codex などの CLI エージェントは MCP サーバーを起動せず CLI のみで全機能を利用でき、MCP 対応クライアントは `university-fetch-mcp` で標準 MCP を利用できます。
 
 > **非公式ツールに関する免責**
 > 本ツールは非公式の個人開発ソフトウェアであり、法政大学および各システム提供元とは一切関係ありません。利用は自己責任とし、法政大学および各システムの利用規約・ガイドラインを遵守してください。
 
 ## 実行形態
 
-本ツールは、**各利用者が自分の法政大学アカウントを使用し、自分の PC 上にローカル CLI / ローカル MCP サーバーとして立てて使う**前提で設計されています。
+本ツールは、**各利用者が自分の法政大学アカウントを使用し、自分の PC（ローカル端末）上でローカル CLI / ローカル MCP サーバーとして立てて使う**前提で設計されています。共有サーバーや代理収集サービスではなく、ローカル端末上で各自のアカウント・保存先を使用する前提です。
 
 - 共有サーバー運用やアカウント共有は想定していません。
 - 設定ファイル・ブラウザプロファイル・台帳はリポジトリ外（既定: `~/.config/university-fetch/`）に保存します。
 - キャッシュは `~/.cache/university-fetch/` に保存します。
 
+## 機能構成（全 19 ツール・7 系統）
+
+本ツールは **全 19 ツール・7 系統**で構成されます。19 個の MCP ツールはすべて CLI からも同じコア実装を直接呼び出せます。
+
+| 系統 | 対象 / 主なツール |
+| --- | --- |
+| 1. 認証・環境状態 | `auth_status` / `auth-status`、`doctor`、`config`、`init` などの状態確認 |
+| 2. LMS 科目・資料取得（WebClass / CIS Moodle / 授業専用サイト `site`） | `list_courses`、`list_items`、`resolve_items`、`fetch_items`、`search_materials`（取得済み資料検索）、`get_course_updates`（科目一覧差分） |
+| 3. 締切・タスク差分 | `get_due_items` / `get-due-items`、`sweep_due_text` / `sweep-due-text`、`diff_tasks` / `diff-tasks` |
+| 4. 時間割・シラバス | `get_timetable` / `get-timetable`、`get_syllabus_info` / `get-syllabus-info`、`search_syllabus` / `search-syllabus` |
+| 5. 図書館 OPAC | `search_opac` / `search-opac`、`get_opac_item` / `get-opac-item` |
+| 6. 学部お知らせ | `list_faculty_news` / `list-faculty-news`、`get_faculty_news_item` / `get-faculty-news-item` |
+| 7. Hoppii ポータル（メッセージ・Web 掲示板） | `list_hoppii_items` / `list-hoppii-items`、`get_hoppii_item` / `get-hoppii-item` |
+
 ## 教材の取り扱い
 
 ダウンロードした講義資料・シラバス・掲示内容等の教材は、**私的学習の範囲内でのみ利用**し、**第三者への再配布・公開は行わないでください**。
 
-## 読み取り専用の安全境界（と明示的な例外 2 点）
+## 読み取り専用の安全境界（と明示的な例外 3 点）
 
-原則として、**課題提出・小テストや試験の受験開始・出席登録・掲示板投稿・削除・移動**などの LMS 変更系機能は実装・許可していません。通信層で許可ホスト・経路・メソッドを限定する読み取り専用ガードを備えています（認証・同意、閲覧用 AJAX、資料閲覧開始の確認済み単発 POST を除く）。
+原則として、**課題提出・小テストや試験の受験開始・出席登録・掲示板投稿・削除・移動・OPAC の予約/貸出延長/ILL**などの変更系機能は実装・許可していません。通信層で許可ホスト・経路・メソッドを限定する読み取り専用ガードを備えています（認証・同意、閲覧用 AJAX、資料閲覧開始の確認済み単発 POST を除く）。
 
-**明示的な例外 2 点**:
+**明示的な例外 3 点**:
 
-1. **`get_hoppii_item`**: 詳細取得に伴い、WebClass / Hoppii 側の仕様により対象のお知らせ・メッセージが**既読化**される場合があります。既読状態を変更したくない場合は `list_hoppii_items` のみを使用してください。
-2. **`get_course_updates`**: 前回一覧との差分検出のため、**ローカル環境**（`~/.config/university-fetch/course-snapshots/`）に基準スナップショットファイルを保存・更新します。LMS 側は一切変更しません。
+1. **`get_hoppii_item` / `get-hoppii-item`**: 詳細取得に伴い、WebClass / Hoppii 側の仕様により対象のお知らせ・メッセージが**既読化**される場合があります。既読状態を変更したくない場合は `list_hoppii_items` / `list-hoppii-items` のみを使用してください。
+2. **`get_course_updates` / `get-course-updates`**: 前回一覧との差分検出のため、**ローカル環境**（`~/.config/university-fetch/course-snapshots/`）に基準スナップショットファイルを保存・更新します。LMS 側は一切変更しません。
+3. **`fetch_items` / `fetch-items`**: 取得した資料をローカル（`base_dir`）へ保存し、`~/.config/university-fetch/manifest.json` の台帳を更新します。LMS 側は一切変更しません。
 
 ## 対応範囲（全学部共通 vs 情報科学部向け）
 
@@ -40,6 +56,10 @@ Antigravity / Codex / Claude Desktop など特定の AI 製品に依存せず、
 | **全学部共通** | 学部お知らせ（`faculty-news`） | 学部公式サイトのお知らせ一覧・詳細 |
 | **情報科学部（CIS）向け** | CIS Moodle（`moodle`） | 学外利用時は VPN 接続が必要（OS 側 VPN・学内ネットワークは `external`、VPN ヘルパーは `helper`、Moodle を使わない場合のみ `disabled`） |
 | **情報科学部（CIS）向け** | 授業専用サイト（`site`） | `~/.config/university-fetch/course-sites.json` で設定したサイト |
+
+## Gmail 連携について
+
+Gmail 連携は意図的に `university-fetch` に組み込んでいません。大学からのメールを LMS・時間割・締切と組み合わせる場合は、AI クライアント側の Gmail 拡張 / コネクタ（extension / connector）を併用してください。
 
 ## 対応 OS
 
@@ -112,7 +132,22 @@ university-fetch courses add --code S0001 --folder "Sample Course" --webclass-co
 university-fetch courses add --code S0002 --folder "Sample Course 2" --webclass-code S0002 --alias "Sample2" --pretty
 ```
 
-> **重要**: 認証が必要な LMS 操作（WebClass / Hoppii / CIS Moodle）では、MCP サーバー（`university-fetch-mcp`）が非対話のため、**初回ログインは必ず CLI（`university-fetch login`）で専用ブラウザプロファイルにセッションを作成してから** MCP サーバーを起動してください。`university-fetch login` はヘッド付きブラウザでログインページのタブを開くので、ブラウザ上でログインを完了し、**専用 CDP ブラウザを起動したままにしてください**。この専用 CDP ブラウザは、MCP サーバーを `pipe` トランスポートで起動して引き継ぐか（引き継ぎ時にセッション Cookie を自動的に移行し、所有する専用 CDP ブラウザを自動停止します）、明示的に `university-fetch browser-stop` を実行するまで残してください（セッションのみの Cookie を CLI コマンド間で保持するため）。`search_materials` / `search_opac` / `search_syllabus` / `list_faculty_news` など認証不要・ローカルの MCP ツールは事前ログインなしで利用できます。
+> **重要**: 認証が必要な LMS 操作（WebClass / Hoppii / CIS Moodle）では、非対話の MCP サーバー（`university-fetch-mcp`）を利用する前に **CLI（`university-fetch login`）で専用ブラウザプロファイルにセッションを作成してから** MCP サーバーを起動してください（CLI のみで利用する場合も同じく `university-fetch login` が必要です）。`university-fetch login` はヘッド付きブラウザでログインページのタブを開くので、ブラウザ上でログインを完了し、**専用 CDP ブラウザを起動したままにしてください**。この専用 CDP ブラウザは、MCP サーバーを `pipe` トランスポートで起動して引き継ぐか（引き継ぎ時にセッション Cookie を自動的に移行し、所有する専用 CDP ブラウザを自動停止します）、明示的に `university-fetch browser-stop` を実行するまで残してください（セッションのみの Cookie を CLI コマンド間で保持するため）。`search_materials` / `search_opac` / `search_syllabus` / `list_faculty_news` など認証不要・ローカルのツールは、CLI / MCP のどちらからも事前ログインなしで利用できます。
+
+### 保存先 `base_dir` と科目フォルダ設定（`course-folders.json`）
+
+保存先の正本は `~/.config/university-fetch/course-folders.json` です。`base_dir`（既定: `~/Documents/university-materials`）と科目フォルダ対応（`courses`）を管理します。`university-fetch init --base-dir <path>` で保存先を指定でき、非対話実行では `--create-base-dir` を付けると未作成の `base_dir` を安全に作成します。科目対応は `university-fetch courses init` と `university-fetch courses add` で登録します（`--course-map <path>` で別ファイルを指定可能）。
+
+```bash
+# 保存先 base_dir を指定して初期設定（未作成なら --create-base-dir で作成）
+university-fetch init --yes --base-dir ~/Documents/university-materials --create-base-dir --faculty-code AK --backend none --vpn-mode external --pretty
+
+# 科目フォルダ対応表の初期化・追加（既定: ~/.config/university-fetch/course-folders.json）
+university-fetch courses init --pretty
+university-fetch courses add --code S0003 --folder "Sample Course 3" --webclass-code S0003 --alias "Sample3" --pretty
+```
+
+リポジトリ内の `config/course-folders.json` は `base_dir` の既定値だけを持つ空テンプレート（`courses: []`）です。実データは `~/.config/university-fetch/course-folders.json` に置いてください。取得開始前に `base_dir` の実在を確認し、未存在の場合はディレクトリを新規作成せず `BASE_DIR_UNAVAILABLE` で停止します。
 
 ### 4. 設定管理コマンド
 
@@ -293,7 +328,7 @@ university-fetch diff-tasks --source moodle --course moodle:1001 --input notion-
 
 ## 取得済み資料の検索
 
-`search-materials`（別名 `search_materials`）は `~/.config/university-fetch/manifest.json` に記録された取得済み資料のタイトル・ファイル名を検索します（ネットワーク通信・ファイル書込みなし）。MCP ツール `search_materials` と同じコア実装を使用します。
+`search-materials`（別名 `search_materials`）は `~/.config/university-fetch/manifest.json` に記録された取得済み資料の**メタデータ**（タイトル・ファイル名・科目など）を検索します（ネットワーク通信・ファイル書込みなし）。**検索対象はローカル取得台帳のメタデータであり、PDF や文書内の本文（フルテキスト）は検索しません。** MCP ツール `search_materials` と同じコア実装を使用します。
 
 ```bash
 # 取得済み資料をタイトル・ファイル名で検索
@@ -301,9 +336,20 @@ university-fetch search-materials --query "Sample" --pretty
 
 # ソースや科目を絞り込んで検索
 university-fetch search-materials --query "Sample" --source webclass --course S0001 --pretty
+
+# 件数上限・拡張子・取得日時・実ファイル存在を指定して検索
+university-fetch search-materials --query "Sample" --limit 20 --ext pdf,pptx --since 2026-04-01 --check-exists --pretty
+university-fetch search-materials --query "Sample" --ext .PDF --pretty
 ```
 
-フラグは `--query`（必須）、`--source`（`webclass` / `moodle` / `site` / `all`、既定 `all`）、`--course`、`--manifest`、`--course-map` に対応します。
+フラグは `--query`（必須）、`--source`（`webclass` / `moodle` / `site` / `all`、既定 `all`）、`--course`、`--manifest`、`--course-map` に加え、以下に対応します。
+
+| CLI フラグ | MCP 入力 | 説明 |
+| --- | --- | --- |
+| `--limit <1..500>` | `limit` | 返却件数の上限。`count`・`total_count`・`truncated` を返します。 |
+| `--ext <ext1,ext2,...>`（別名 `--extensions`） | `extensions`（配列） | 拡張子で絞り込みます。CLI ではカンマ区切り（例: `--ext pdf,pptx`、`--ext .PDF`）。大文字小文字を無視し、先頭の `.` は正規化されます。 |
+| `--since <YYYY-MM-DD\|ISO-8601>` | `since` | `fetched_at` に対する厳密な日付・タイムスタンプ下限で絞り込みます。 |
+| `--check-exists` | `check_exists` | ディスク上の実ファイル存在を検査し、各結果に `exists: true/false`、トップレベルに `missing_count` を返します。ファイルが欠けていても検索自体は失敗させません。 |
 
 ## シラバス検索・詳細（CLI）
 
@@ -392,6 +438,16 @@ university-fetch search-opac --query "Python" \
   | university-fetch get-opac-item --args-file -
 ```
 
+## コマンド仕様の自己探索（`schema`）
+
+`university-fetch schema` は、CLI コマンド一覧（MCP ツール対応の 19 コマンドと、`init`・`doctor`・`config`・`courses`・`login`・`browser-stop`・`auth-set`・`auth-clear` などの CLI 専用コマンド）を機械可読 JSON で返します。`university-fetch schema <command>`（例: `university-fetch schema search-materials --pretty`、snake_case 別名の `university-fetch schema search_materials --pretty` も可）で各コマンドの引数・説明を取得できます。Codex などの CLI エージェントは MCP サーバーを起動せずに `schema` で仕様を自己探索できます。
+
+```bash
+university-fetch schema --pretty
+university-fetch schema search-materials --pretty
+university-fetch schema search_materials --pretty
+```
+
 ## 科目一覧の差分
 
 ```bash
@@ -430,7 +486,7 @@ university-fetch get-hoppii-item --item-id hoppii:bulletin:12345 --pretty
 
 ### MCP 全 19 ツール ↔ CLI コマンド完全対応表
 
-19 個の MCP ツールはすべて CLI から同じコア実装を直接呼び出せます。CLI の正規コマンドは kebab-case で、MCP ツール名と同じ snake_case（例: `list-courses` / `list_courses`）も別名として受け付けます。`--args-file <path|->` は全コマンド共通で利用できます。
+19 個の MCP ツールはすべて CLI から同じコア実装を直接呼び出せます。CLI の正規コマンドは kebab-case で、MCP ツール名と同じ snake_case（例: `list-courses` / `list_courses`）も別名として受け付けます。`--args-file <path|->` は 19 個の MCP 対応コマンド（`auth-status`〜`get-hoppii-item`）で利用でき（`init`・`doctor`・`config`・`courses`・`schema` などの CLI 専用コマンドは対象外）、`university-fetch schema <command>` で各コマンドの機械可読な仕様を確認できます。
 
 | # | MCP ツール | CLI コマンド（正規形） | ログイン | 読み取り専用・例外 |
 | --- | --- | --- | --- | --- |
@@ -449,7 +505,7 @@ university-fetch get-hoppii-item --item-id hoppii:bulletin:12345 --pretty
 | 13 | `list_faculty_news` | `list-faculty-news` | 不要 | 読み取り専用 |
 | 14 | `get_faculty_news_item` | `get-faculty-news-item` | 不要 | 読み取り専用 |
 | 15 | `diff_tasks` | `diff-tasks` | LMS は要、`site` のみは不要 | 読み取り専用（Notion へ接続しない） |
-| 16 | `search_materials` | `search-materials` | 不要 | 読み取り専用（ローカル台帳のみ、ネットワーク通信・書込みなし） |
+| 16 | `search_materials` | `search-materials` | 不要 | 読み取り専用（ローカル台帳のメタデータのみ、PDF 本文は検索しない、ネットワーク通信・書込みなし） |
 | 17 | `get_course_updates` | `get-course-updates` | 要（`site` のみは不要） | 例外: ローカル基準スナップショットを保存・更新（LMS 側は変更しない） |
 | 18 | `list_hoppii_items` | `list-hoppii-items` | 要 | 読み取り専用（既読化しない） |
 | 19 | `get_hoppii_item` | `get-hoppii-item` | 要 | 例外: 詳細取得に伴い対象が既読化される場合あり（`read_state_changed` 等で開示） |
