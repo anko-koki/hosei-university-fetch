@@ -1,0 +1,14 @@
+{
+  "year": null,
+  "term": null,
+  "default_faculty_code": null,
+  "calendar": {
+    "periods": [],
+    "no_classes": [],
+    "classes_on_holidays": [],
+    "makeup_days": [],
+    "makeup_classes": []
+  },
+  "classes": [],
+  "overrides": []
+}

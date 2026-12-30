@@ -1,0 +1,392 @@
+<!DOCTYPE html><html lang="ja"><body>
+<div id="list_tabs_0">
+<script type="text/javascript">
+		var currentWidth = document.documentElement.clientWidth;
+
+		$(document).ready(function(){
+
+				<!-- 全選択 20160530-->
+				$('#opac-all-check-top,#opac-all-check-bottom').on('click', function(event) {
+					if ($(this).attr('data-checked') == 'false') {
+						$('input.result-check').prop('checked', true);
+						$('#opac-all-check-top,#opac-all-check-bottom').attr('data-checked', 'true');
+						$('#opac-all-check-top').children().eq(0).removeClass("glyphicon-check").addClass("glyphicon-unchecked");
+						$('#opac-all-check-bottom').children().eq(0).removeClass("glyphicon-check").addClass("glyphicon-unchecked");
+						$('#opac-all-check-top,#opac-all-check-bottom').children().next().text("全解除");
+					} else {
+						$('input.result-check').prop('checked', false);
+						$('#opac-all-check-top,#opac-all-check-bottom').attr('data-checked', 'false');
+						$('#opac-all-check-top').children().eq(0).removeClass("glyphicon-unchecked").addClass("glyphicon-check");
+						$('#opac-all-check-bottom').children().eq(0).removeClass("glyphicon-unchecked").addClass("glyphicon-check");
+						$('#opac-all-check-top,#opac-all-check-bottom').children().next().text("全選択");
+					}
+					event.preventDefault();
+				});
+
+			// コンテンツの位置を記憶する用
+			var history_sidr_place = 0;
+
+			$('#only-click,.only-click').sidr({
+				name: 'facet',
+				bind: 'click',
+				body: '#sidr-wrapper',
+				onOpen: function(){
+					// コンテンツのスクロール位置を記憶しておく
+					history_sidr_place = $(window).scrollTop();
+					// ドロワーボタンを非表示
+					$('#only-click').addClass('hide');
+					 // 壁を表示
+					$('#wall').removeClass('hide');
+				},
+				// 開いた後に実行
+				onOpenEnd: function(){
+					// コンテンツをスクロール分ずらして元の位置を再現
+					$('#sidr-wrapper').css({'top': -history_sidr_place});
+				},
+				onClose: function () {
+				},
+				// 閉じた後に実行
+				onCloseEnd: function(){
+					// コンテンツのずれを解除
+					$('#sidr-wrapper').css({'top': 0});
+					// コンテンツをスクロールして元の位置を再現
+					$('html,body').animate({ scrollTop: history_sidr_place }, 0);
+					// 壁を隠す
+					$('#wall').addClass('hide');
+					// ドロワーボタンを表示
+					$('#only-click').removeClass('hide');
+				}
+			});
+		});
+
+
+			$( window ).resize(function () {
+				var w = document.documentElement.clientWidth;
+				if (currentWidth != w) {
+					currentWidth = w;
+					if (window.innerWidth > 767) {
+						$('.sidr').css('position', 'static');
+						if ($("#sidr-wrapper").hasClass("sidr-open")) {
+							// 既にスライダーを開いていた場合はスライダーを閉じる
+							$.sidr('close', 'facet');
+						}
+					} else {
+						$('.sidr').css('position', 'fixed');
+					}
+				}
+			});
+
+
+		<!-- Moreボタンのトグル -->
+		function setMoreClose(obj) {
+			if(obj.text == "+ More") {
+				obj.text = "- Close";
+			} else {
+				obj.text = "+ More";
+			}
+		}
+
+	</script>
+	<div class="row column-3">
+
+		<div class="search-column col-xs-12 col-sm-9 col-md-10 col-lg-10 col-sm-push-3 col-md-push-2 col-lg-push-2">
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+	<script type="text/javascript">
+	//<![CDATA[
+		$(document).ready( function() {
+
+				img_out_link_list_all('/opac/opac_imgoutlink/', '[[{"datatype": "10", "jfcd": "1", "isbn": "9784130420655", "bibid": "1100150570"}]]', 'TEST_CSRF', 'google,bookplus,ndl', '1');
+
+
+				get_local_bib_data('/opac/opac_search_localhold/', '[[{"datatype": "10", "mtid": "", "bibid": "1100150570", "fieldcd": ""}]]', 'TEST_CSRF', '0', '', '', 'opkey=TEST_OPKEY&start=&totalnum=1&list_disp=20&list_sort=0');
+
+
+
+				get_recommend_stamp_all('/opac/opac_stamp/', '[[{"kind": "BBBOOK", "issn": "", "isbn": "9784130420655", "bibid": "1100150570"}]]', 'TEST_CSRF', '0');
+
+		});
+	//]]>
+	</script>
+
+<div class="btn-facet-pull hidden-md hidden-sm hidden-lg">
+	<a id="only-click" href="#facet">»&nbsp;絞込条件</a>
+</div>
+<div id="search-results">
+	<h3 class="search-results-heading-title text-inline text-secondary">検索結果</h3>
+
+
+		<p class="search-results-text text-inline"><font color="#008000">本学の蔵書を検索した結果です。<br>
+電子媒体は詳細画面からリンクする事が可能です。自宅など学外から電子媒体を表示させる場合は、【ＶＰＮ接続】を行う必要があります。 </font></p>
+
+	<p class="current-search-key">検索キーワード：<span>(書名に左の語を含む: 統計学入門 AND 著者名に左の語を含む: 東京大学教養学部)</span></p>
+	<div class="sort-section clearfix">
+		<p class="search-results-hits_num pull-left">該当件数:1件</p>
+		<div class="pull-right">
+
+				<ul class="list-inline list-mgn-l">
+
+						<li>
+							<label for="relevancy"><span class="sort-label">並び順:</span></label>
+							<span class="sort-list">
+								<select name="list_sort" id="list_sort" onchange="sortChange('/opac/opac_search/?lang=0&amp;amode=22&amp;opkey=TEST_OPKEY&amp;start=1&amp;cmode=0&amp;place=');">
+
+										<option value="0" selected="selected">関連度</option>
+
+										<option value="1">書　名(昇順)</option>
+
+										<option value="2">書　名(降順)</option>
+
+										<option value="3">著者名(昇順)</option>
+
+										<option value="4">著者名(降順)</option>
+
+										<option value="5">出版年(昇順)</option>
+
+										<option value="6">出版年(降順)</option>
+
+								</select>
+							</span>
+						</li>
+
+					<li>
+						<label for="display-num"><span class="sort-label">一覧表示件数:</span></label>
+						<span class="sort-list">
+							<select name="list_disp" id="list_disp" onchange="sortChange('/opac/opac_search/?lang=0&amp;amode=22&amp;opkey=TEST_OPKEY&amp;start=1&amp;cmode=0&amp;place=');">
+
+									<option value="20" selected="selected">20</option>
+
+									<option value="50">50</option>
+
+									<option value="100">100</option>
+
+									<option value="200">200</option>
+
+									<option value="500">500</option>
+
+							</select>件
+						</span>
+					</li>
+				</ul>
+
+		</div><!-- /pull-right -->
+	</div><!-- /sort-section -->
+
+	<div class="search-results-pager clearfix">
+		<ul class="pagination">
+
+		</ul>
+	</div><!-- /.search-results-pager -->
+
+	<!-- /.control-area -->
+
+	<input type="hidden" name="chk_st" value="0">
+	<input type="hidden" name="check" value="">
+	<div id="search-result-list">
+		<ul class="result-list">
+
+
+
+				<li>
+					<div class="row">
+
+							<div class="search-result-left col-xs-3 col-md-2 clearfix">
+								<div class="search-result-check hidden-xs hidden-sm">
+								    <input type="hidden" name="list_bibid" value="1100150570">
+									<input type="hidden" name="list_datatype" value="10">
+
+										<input type="checkbox" class="result-check" name="list" value="0">
+
+									<span class="result-num">1.</span>
+								</div>
+								<div class="result-add-info">
+									<p class="result-book-cover">
+
+
+											<a href="/opac/opac_details/?reqCode=fromlist&amp;lang=0&amp;amode=11&amp;bibid=1100150570&amp;opkey=TEST_OPKEY&amp;start=1&amp;totalnum=1&amp;listnum=0&amp;place=&amp;list_disp=20&amp;list_sort=0" onclick="Display(this.href, '0');return false;" id="img_1100150570">
+
+											<span class="icon-opac_book-2"></span>
+										</a>
+									</p>
+
+										<div id="book-stamp-1100150570" class="result-book-stamp"><div class="dummy_div_m"><img class="img_loading" src="/media/img/icon_loading_m.gif"></div></div><!--/スタンプ表示領域-->
+
+								</div>
+							</div>
+
+
+						<div class="search-result-right col-xs-9 col-md-10">
+
+
+
+
+
+
+								<p class="result-book-title">
+									<a href="/opac/opac_details/?reqCode=fromlist&amp;lang=0&amp;amode=11&amp;bibid=1100150570&amp;opkey=TEST_OPKEY&amp;start=1&amp;totalnum=1&amp;listnum=0&amp;place=&amp;list_disp=20&amp;list_sort=0" onclick="Display(this.href, '0');return false;">
+
+										統計学入門 / 東京大学教養学部統計学教室編
+									</a>
+								</p>
+
+
+										<p class="result-book-publisher"><!--
+											--><!--
+											--><!--
+												-->東京 : 東京大学出版会 , 1991.7<!--
+											--><!--
+											--><!--
+												--><!--
+												-->.&nbsp;-&nbsp;<!--
+												--><!--
+													-->(<a href="/opac/opac_details/?reqCode=fromlist&amp;lang=0&amp;amode=11&amp;place=&amp;bibid=1010375663&amp;start=&amp;opkey=TEST_OPKEY&amp;totalnum=1&amp;list_disp=20&amp;list_sort=0" onclick="Display(this.href, '0');return false;">基礎統計学 / 東京大学教養学部統計学教室編</a> ; 1)<!--
+												--><!--
+											--><!--
+										--></p>
+
+
+
+							<div style="margin-top:5px;">
+								<p class="book-type pull-left">
+									<span class="icon-opac_book-2"></span>&nbsp;図書
+
+
+
+											&lt;1100150570&gt;
+											[BN06504534]
+
+
+								</p>
+
+
+
+										<div id="dtl_1100150570" class="list_bl_block"><br><br><div class="dummy_div_m" style="position:relative;top:-10px;"><img class="img_loading" src="/media/img/icon_loading.gif"></div></div>
+
+
+
+							</div>
+
+						</div>
+					</div><!-- /.row -->
+				</li>
+
+
+		</ul>
+	</div>
+	<!-- /.control-area -->
+	<div class="search-results-pager">
+		<ul class="pagination">
+
+		</ul>
+	</div><!-- /.search-results-pager -->
+</div>
+
+
+		</div>
+
+		<div class="search-column col-xs-12 col-sm-3 col-md-2 col-lg-2 col-sm-pull-9 col-md-pull-10 col-lg-pull-10">
+
+
+
+
+
+
+
+<!--絞込項目：スマートフォンでは隠れて、左のドロワーメニューになる-->
+<div id="facet">
+	<a class="btn-facet-close only-click hidden-md hidden-sm hidden-lg" href="#facet"><span class="glyphicon glyphicon-remove"></span>CLOSE</a>
+
+
+
+
+	<h3 class="facet-head">絞込項目</h3>
+	<div class="facet-body">
+
+
+
+			<div class="facet-item" id="facet_datatype"></div>
+			<script type="text/javascript">
+				get_facet_data('/opac/opac_facet/?lang=0&opkey=TEST_OPKEY&facet_type=datatype&amode=2&cmode=0&place=&list_disp=20&list_sort=0', 'datatype');
+			</script>
+
+			<div class="facet-item" id="facet_dptidpl"></div>
+			<script type="text/javascript">
+				get_facet_data('/opac/opac_facet/?lang=0&opkey=TEST_OPKEY&facet_type=dptidpl&amode=2&cmode=0&place=&list_disp=20&list_sort=0', 'dptidpl');
+			</script>
+
+			<div class="facet-item" id="facet_txtl"></div>
+			<script type="text/javascript">
+				get_facet_data('/opac/opac_facet/?lang=0&opkey=TEST_OPKEY&facet_type=txtl&amode=2&cmode=0&place=&list_disp=20&list_sort=0', 'txtl');
+			</script>
+
+			<div class="facet-item" id="facet_yearkey"></div>
+			<script type="text/javascript">
+				get_facet_data('/opac/opac_facet/?lang=0&opkey=TEST_OPKEY&facet_type=yearkey&amode=2&cmode=0&place=&list_disp=20&list_sort=0', 'yearkey');
+			</script>
+
+			<div class="facet-item" id="facet_fauth"></div>
+			<script type="text/javascript">
+				get_facet_data('/opac/opac_facet/?lang=0&opkey=TEST_OPKEY&facet_type=fauth&amode=2&cmode=0&place=&list_disp=20&list_sort=0', 'fauth');
+			</script>
+
+			<div class="facet-item" id="facet_fpub"></div>
+			<script type="text/javascript">
+				get_facet_data('/opac/opac_facet/?lang=0&opkey=TEST_OPKEY&facet_type=fpub&amode=2&cmode=0&place=&list_disp=20&list_sort=0', 'fpub');
+			</script>
+
+			<div class="facet-item" id="facet_fsh"></div>
+			<script type="text/javascript">
+				get_facet_data('/opac/opac_facet/?lang=0&opkey=TEST_OPKEY&facet_type=fsh&amode=2&cmode=0&place=&list_disp=20&list_sort=0', 'fsh');
+			</script>
+
+			<div class="facet-item" id="facet_fcls"></div>
+			<script type="text/javascript">
+				get_facet_data('/opac/opac_facet/?lang=0&opkey=TEST_OPKEY&facet_type=fcls&amode=2&cmode=0&place=&list_disp=20&list_sort=0', 'fcls');
+			</script>
+
+			<div class="facet-item" id="facet_ptbtr"></div>
+			<script type="text/javascript">
+				get_facet_data('/opac/opac_facet/?lang=0&opkey=TEST_OPKEY&facet_type=ptbtr&amode=2&cmode=0&place=&list_disp=20&list_sort=0', 'ptbtr');
+			</script>
+
+			<div class="facet-item" id="facet_usertag"></div>
+			<script type="text/javascript">
+				get_facet_data('/opac/opac_facet/?lang=0&opkey=TEST_OPKEY&facet_type=usertag&amode=2&cmode=0&place=&list_disp=20&list_sort=0', 'usertag');
+			</script>
+
+			<div class="facet-item" id="facet_usertag_private"></div>
+			<script type="text/javascript">
+				get_facet_data('/opac/opac_facet/?lang=0&opkey=TEST_OPKEY&facet_type=usertag_private&amode=2&cmode=0&place=&list_disp=20&list_sort=0', 'usertag_private');
+			</script>
+
+	</div>
+	<a class="btn-facet-close only-click hidden-md hidden-sm hidden-lg" href="#facet"><span class="glyphicon glyphicon-remove"></span>CLOSE</a>
+</div>
+		</div>
+
+	</div>
+</div>
+<script>img_out_link_list_all('/opac/opac_imgoutlink/', '[[{"datatype": "10", "jfcd": "1", "isbn": "9784130420655", "bibid": "1100150570"}]]', 'TEST_CSRF', 'google,bookplus,ndl', '1');
+
+
+				</script>
+</body></html>

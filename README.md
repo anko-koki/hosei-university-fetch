@@ -1,0 +1,351 @@
+<img src="assets/icon.svg" width="64" height="64" alt="">
+
+# university-fetch
+
+法政大学向け・読み取り専用の講義資料・学務情報取得ツール（CLI + 標準 MCP stdio サーバー）。
+Antigravity / Codex / Claude Desktop など特定の AI 製品に依存せず、構造化 JSON または MCP ツールとして利用できます。
+
+> **非公式ツールに関する免責**
+> 本ツールは非公式の個人開発ソフトウェアであり、法政大学および各システム提供元とは一切関係ありません。利用は自己責任とし、法政大学および各システムの利用規約・ガイドラインを遵守してください。
+
+## 実行形態
+
+本ツールは、**各利用者が自分の法政大学アカウントを使用し、自分の PC 上にローカル CLI / ローカル MCP サーバーとして立てて使う**前提で設計されています。
+
+- 共有サーバー運用やアカウント共有は想定していません。
+- 設定ファイル・ブラウザプロファイル・台帳はリポジトリ外（既定: `~/.config/university-fetch/`）に保存します。
+- キャッシュは `~/.cache/university-fetch/` に保存します。
+
+## 教材の取り扱い
+
+ダウンロードした講義資料・シラバス・掲示内容等の教材は、**私的学習の範囲内でのみ利用**し、**第三者への再配布・公開は行わないでください**。
+
+## 読み取り専用の安全境界（と明示的な例外 2 点）
+
+原則として、**課題提出・小テストや試験の受験開始・出席登録・掲示板投稿・削除・移動**などの LMS 変更系機能は実装・許可していません。通信層で許可ホスト・経路・メソッドを限定する読み取り専用ガードを備えています（認証・同意、閲覧用 AJAX、資料閲覧開始の確認済み単発 POST を除く）。
+
+**明示的な例外 2 点**:
+
+1. **`get_hoppii_item`**: 詳細取得に伴い、WebClass / Hoppii 側の仕様により対象のお知らせ・メッセージが**既読化**される場合があります。既読状態を変更したくない場合は `list_hoppii_items` のみを使用してください。
+2. **`get_course_updates`**: 前回一覧との差分検出のため、**ローカル環境**（`~/.config/university-fetch/course-snapshots/`）に基準スナップショットファイルを保存・更新します。LMS 側は一切変更しません。
+
+## 対応範囲（全学部共通 vs 情報科学部向け）
+
+| 区分 | 対応ソース / 機能 | 備考 |
+| --- | --- | --- |
+| **全学部共通** | WebClass（Hoppii 経由） | 科目・資料一覧、解決、ダウンロード、締切取得 |
+| **全学部共通** | Hoppii ポータル | メッセージ・Web掲示板の一覧・詳細 |
+| **全学部共通** | シラバス（`syllabus`） | 検索・詳細取得（公開 Web シラバス） |
+| **全学部共通** | 図書館 OPAC（`opac`） | 蔵書検索・書誌/所蔵詳細（ログイン不要・公開） |
+| **全学部共通** | 学部お知らせ（`faculty-news`） | 学部公式サイトのお知らせ一覧・詳細 |
+| **情報科学部（CIS）向け** | CIS Moodle（`moodle`） | 学外利用時は VPN 接続が必要（OS 側 VPN・学内ネットワークは `external`、VPN ヘルパーは `helper`、Moodle を使わない場合のみ `disabled`） |
+| **情報科学部（CIS）向け** | 授業専用サイト（`site`） | `~/.config/university-fetch/course-sites.json` で設定したサイト |
+
+## 対応 OS
+
+- **macOS**
+- **Linux**
+- **Windows**: WSL2 上の Linux 環境として利用してください。
+
+## セットアップ手順
+
+### 1. 前提ソフトウェア
+
+- **Node.js >= 22.1**（`22.1.0` 以上。`URL.parse` を使用するため Node.js 22.1.0 以上が必要）
+- **qpdf**（PDF ページツリー検証に使用）
+- **lsof** と **ps**（`procps`。専用 Chromium ブラウザの所有権確認に使用。Linux では `sudo apt-get install -y lsof procps` で導入できる `lsof` と `procps` パッケージが必要。macOS は標準の `/usr/sbin/lsof` と `/bin/ps` を使用）
+- **Python 3.8+** の `python3`（`university-fetch` 本体の CLI / MCP サーバー用。`UNIVERSITY_FETCH_PYTHON` または `runtime.json` の `python_bin` で変更可能）
+- **Python 3.11+**（任意: Linux 向け VPN ヘルパー `vpn-helper-linux/` およびそのテストスイート用。`asyncio.timeout` と PEP 604 ユニオン型注釈を使用するため Python 3.11 以上が必要）
+- **Swift ツールチェーン**（任意: macOS の `keychain` 認証バックエンドで `auth-set` / `auth-clear` を使用する場合に必要。`/usr/bin/swift` を使用）
+- **libsecret-tools**（任意: Linux の `secret_service` 認証バックエンドで `auth-set` / `auth-clear` を使用する場合に必要。`sudo apt-get install -y libsecret-tools` で導入）
+
+```bash
+# macOS
+brew install qpdf python3 lsof
+
+# Linux (Debian/Ubuntu)
+sudo apt-get install -y qpdf python3 lsof procps
+```
+
+Linux / WSL2 では、Playwright Chromium の実行に必要な OS 共有ライブラリを Debian/Ubuntu などの対応ディストリビューションで導入してください。
+
+```bash
+sudo npx playwright install-deps chromium
+```
+
+手動ログイン（`university-fetch login`）はヘッド付き（headed）ブラウザを起動するため、動作する GUI ディスプレイが必要です。WSL2 では WSLg、Linux では X11 または Wayland のデスクトップセッションで実行してください。ブラウザが起動しない場合は、WSL2 では WSLg が有効か（必要に応じて `wsl --update`）、Linux では `$DISPLAY` または `$WAYLAND_DISPLAY` が設定されているかを確認してください。
+
+### 2. インストール
+
+```bash
+npm run setup
+# または
+./scripts/install.sh
+```
+
+セットアップスクリプトは Node.js >= 22.1 / qpdf / Python 3.8+ / Playwright Chromium を確認し（`lsof` と `ps` が見つからない場合は警告と導入コマンドを表示）、グローバルランチャー `university-fetch` を配置します（macOS では書き込み可能かつ PATH に含まれる `/opt/homebrew/bin` や `/usr/local/bin`、それ以外および Linux では `~/.local/bin` に配置。`--bin-dir <dir>` または `UNIVERSITY_FETCH_BIN_DIR` で変更可能）。再実行しても既存の設定・台帳・ブラウザプロファイル・資格情報は破壊されません。
+
+### 3. 初期設定・環境診断・初回ログイン
+
+```bash
+# 1. 対話式初期設定ウィザード（非対話環境では --yes と各種フラグを指定）
+university-fetch init --pretty
+
+# 例: 非対話での初期設定（--create-base-dir を付けると未作成の base_dir を安全に作成）
+university-fetch init --yes --base-dir ~/Documents/university-materials --create-base-dir --faculty-code AK --backend none --vpn-mode external --pretty
+
+# 2. 依存・設定・保存先・認証・Moodle 到達性・VPN の一括診断
+#    既定の時間割ファイルが不正な場合は --timetable <path> で有効なファイルを指定可能
+university-fetch doctor --pretty
+
+# 3. 初回ログイン（認証が必要な LMS 操作の前に CLI で実行。
+#    ログイン後は専用 CDP ブラウザを MCP の pipe 引き継ぎまたは browser-stop まで残す）
+university-fetch login --pretty
+
+# 4. 履修科目のフォルダ対応表を初期化・追加
+#    既定保存先: ~/.config/university-fetch/course-folders.json（--course-map <path> で変更可能）
+university-fetch courses init --pretty
+university-fetch courses add --code S0001 --folder "Sample Course" --webclass-code S0001 --moodle-id 9001 --pretty
+university-fetch courses add --code S0002 --folder "Sample Course 2" --webclass-code S0002 --alias "Sample2" --pretty
+```
+
+> **重要**: 認証が必要な LMS 操作（WebClass / Hoppii / CIS Moodle）では、MCP サーバー（`university-fetch-mcp`）が非対話のため、**初回ログインは必ず CLI（`university-fetch login`）で専用ブラウザプロファイルにセッションを作成してから** MCP サーバーを起動してください。`university-fetch login` はヘッド付きブラウザでログインページのタブを開くので、ブラウザ上でログインを完了し、**専用 CDP ブラウザを起動したままにしてください**。この専用 CDP ブラウザは、MCP サーバーを `pipe` トランスポートで起動して引き継ぐか（引き継ぎ時にセッション Cookie を自動的に移行し、所有する専用 CDP ブラウザを自動停止します）、明示的に `university-fetch browser-stop` を実行するまで残してください（セッションのみの Cookie を CLI コマンド間で保持するため）。`search_materials` / `search_opac` / `search_syllabus` / `list_faculty_news` など認証不要・ローカルの MCP ツールは事前ログインなしで利用できます。
+
+### 4. 設定管理コマンド
+
+```bash
+university-fetch config path --pretty
+university-fetch config show --pretty
+university-fetch config set default_faculty_code AK --pretty
+university-fetch config set vpn.mode external --pretty
+university-fetch config unset default_faculty_code --pretty
+```
+
+CLI ワークフローでは `browser.transport` を変更せず、既定の `cdp` のままにしてください。`university-fetch login` が開いたタブでログインを完了した後は、セッションのみの Cookie を CLI コマンド間で保持するため、専用 CDP ブラウザを、MCP サーバーを `pipe` トランスポートで起動して引き継ぐまで（引き継ぎ時にセッション Cookie を自動的に移行し、所有する専用 CDP ブラウザを自動停止します）、または `university-fetch browser-stop` を実行するまで起動したままにしてください。CLI のみで作業を終える場合は `university-fetch browser-stop` で明示的に停止してください。`browser.transport` を `pipe` に設定すると手動ログインで作成したセッションのみの Cookie が CLI コマンド間で失われます。`pipe` トランスポートのブラウザは所有プロセスの終了時に閉じられるため、長時間起動する MCP サーバー専用として、下記の MCP クライアント設定の `env` に `"UNIVERSITY_FETCH_BROWSER_TRANSPORT": "pipe"` を指定して使用してください（CLI / `runtime.json` のグローバル設定にはしないでください）。
+
+リポジトリ内の `config/course-folders.json`・`config/course-sites.json`・`config/timetable.json` は空のテンプレートです。実データは `~/.config/university-fetch/` 配下で管理します。
+
+### 授業専用サイト（`site`）の `course-sites.json`
+
+`site` ソースでは `~/.config/university-fetch/course-sites.json`（`--course-sites <path>` または `UNIVERSITY_FETCH_COURSE_SITES_PATH` で変更可能）に授業専用サイトを登録します。リポジトリ同梱の `config/course-sites.json` は空のテンプレート（`{"courses": []}`）のまま変更しないでください。実データはユーザー設定側に配置してください。
+
+```json
+{
+  "courses": [
+    {
+      "course_code": "C0001",
+      "course_name": "Sample Course",
+      "course_url": "https://course.example/sample/",
+      "parser": "logic-schedule"
+    }
+  ]
+}
+```
+
+- `courses` は配列で、各要素に空でない文字列の `course_code` / `course_name` / `course_url` と `parser` が必要です。
+- `course_code` は `[A-Za-z0-9._-]+` のみ使用でき、大文字小文字を無視して一意である必要があります。
+- `course_url` は `https://` で始まり、ユーザー情報・クエリ・フラグメントを含まず、パスが `/` で終わる URL（末尾 `/` 必須）である必要があります。正規化後の URL も一意である必要があります。
+- `parser` は現在 `logic-schedule` のみ対応しています（「スライド」列を含む時間割表から資料リンク・日程・締切を抽出）。
+- 授業は `course_code`・`course_name`・`course_url`、または `course-folders.json` のマッピング（`site:` キー）で指定できます。
+
+## 認証情報の扱い
+
+認証には普段使いのブラウザと分離された専用 Chromium プロファイル（`~/.config/university-fetch/browser-profile`）を使用します。パスワード等の資格情報を平文設定ファイル（`runtime.json` など）に保存することはありません。
+
+| バックエンド | 既定 OS / 用途 | 概要 |
+| --- | --- | --- |
+| `keychain` | **macOS 既定** | macOS Keychain に保存（`auth-set` / `auth-clear` 対応） |
+| `none` | **Linux 既定** | 専用ブラウザでの手動ログインのみ（`university-fetch login`） |
+| `secret_service` | Linux オプション | libsecret / D-Bus Secret Service（ヘッドレス/WSL2 では利用不可の場合あり） |
+| `command` | 共通オプション | 外部コマンド（例: `op`、`pass`、`bw` 等）から動的取得 |
+| `oci_vault` | 共通オプション | OCI Vault（OCI Instance Principal 環境と OCI Python SDK が必要）から動的取得 |
+
+```bash
+# 現在の認証バックエンドと状態を確認
+university-fetch auth-status --pretty
+```
+
+非対話 `init --yes --backend none` 等で `auth.backend` が `none` になっている場合、`auth-set` で資格情報を登録する前に利用するバックエンドへ切り替えてください。`keychain`（macOS）は Swift ツールチェーン（`/usr/bin/swift`）、`secret_service`（Linux の Secret Service 利用可能環境）は `libsecret-tools`（`secret-tool`）が必要です。`auth.backend` が `none` のまま手動ログインのみで運用する場合は `auth-set` は不要です。
+
+```bash
+# macOS
+university-fetch config set auth.backend keychain
+
+# Linux (Secret Service 利用可能環境)
+university-fetch config set auth.backend secret_service
+```
+
+```bash
+# keychain / secret_service 利用時の資格情報登録（セッション切れ時の自動再ログイン用）
+# パスワードは画面に表示されず、コマンドライン引数にも渡されません。
+# Moodle 用
+STUDENT_ID="your-student-id"
+(
+  trap 'unset PASS' EXIT
+  IFS= read -rs PASS || exit $?
+  printf '%s' "$PASS" | university-fetch auth-set --source moodle --username "$STUDENT_ID"
+)
+```
+
+```bash
+# WebClass 用
+STUDENT_ID="your-student-id"
+(
+  trap 'unset PASS' EXIT
+  IFS= read -rs PASS || exit $?
+  printf '%s' "$PASS" | university-fetch auth-set --source webclass --username "$STUDENT_ID"
+)
+```
+
+自動ログインにはサーキットブレーカーがあり、連続失敗時は資格情報の送信を停止します。
+
+## VPN ヘルパーと CIS Moodle 接続
+
+**CIS Moodle（`moodle`）は情報科学部（CIS）向けの機能です。** 学外から CIS Moodle にアクセスする場合は、大学の VPN 接続または別途構成する VPN ヘルパーが必要です。`runtime.json` の `vpn.mode`（または `university-fetch config set vpn.mode external` のように指定）で動作を選択できます。通常のローカル macOS / Linux / WSL2 環境では、OS 側 VPN や学内ネットワークをそのまま利用できる **`vpn.mode: external` を推奨**します。
+
+| `vpn.mode` | 説明 |
+| --- | --- |
+| `external` | OS 側の VPN（大学公式 VPN クライアント等）や学内ネットワークなど、利用者が既に接続している経路をそのまま使用（VPN ヘルパーは使用しない）。学内ネットワークや OS レベルで VPN 接続している場合はこれを選択 |
+| `helper` | 別途構成する VPN ヘルパーソケット経由で必要時のみ接続（Linux 向け `vpn-helper-linux/` 同梱。macOS は別途インストールしたヘルパーが必要） |
+| `disabled` | **CIS Moodle へのアクセスを完全に無効化**（CIS Moodle を使わない場合専用）。`moodle` を明示指定した操作はエラーになり、`all` 指定時も Moodle は対象外。学内ネットワークや OS 側 VPN を使う場合は `disabled` ではなく `external` を選択 |
+
+- `external` は CIS Moodle への到達性を確認し、到達できない場合は接続方法を案内するエラーになります。
+- `disabled` は「VPN を使わない」設定ではなく「CIS Moodle 機能自体を使わない」設定です。学内ネットワーク利用時や OS 側 VPN 接続時に `disabled` を設定すると CIS Moodle にアクセスできなくなります。
+- **同梱の Linux 向けヘルパー（`vpn-helper-linux/`）は、OCI の Instance Principal 環境（OCI Python SDK 導入済み）向けです。** このヘルパーは systemd と特権ネットワーク操作（ルート権限でのトンネル・経路設定）を前提としており、OCI 環境を持たない通常のローカル PC での利用を想定していません。通常のローカル macOS / Linux / WSL2 では `external` を使用してください。
+- **`oci_vault` 認証バックエンド単体（`vpn-helper-linux/` を使わない構成）が必要とするのは、OCI の Instance Principal 環境と OCI Python SDK のみです。** systemd や特権ネットワーク操作は必要ありません。OCI 環境を持たない通常のローカル PC では `command` や `keychain` / `secret_service` など他の認証バックエンドを使用してください。
+- **macOS 向け VPN ヘルパーデーモンはこのリポジトリに同梱されていません。** macOS で `helper` モードを使う場合は別途インストールしたヘルパーが必要です。macOS の `helper` モードでは macOS Keychain に保存された VPN 資格情報を参照できます。
+
+Linux 向け VPN ヘルパーの構成手順（OCI Instance Principal、OCI Python SDK、systemd、特権ネットワーク要件を含む）は [`vpn-helper-linux/README.md`](vpn-helper-linux/README.md) を参照してください。
+
+## 3層資料取得コマンド（CLI）
+
+```bash
+# 層1: 科目・項目一覧
+university-fetch list-courses --source all --pretty
+university-fetch list-items --source webclass --course S0001 --pretty
+university-fetch list-items --source moodle --course "Sample Course" --pretty
+
+# 層2〜層3: 項目解決（読み取り専用）→ ダウンロード・検証・台帳記録（manifest.json）
+university-fetch resolve-items --source webclass --course S0001 --items wc:S0001:fe36be8672d3 \
+  | university-fetch fetch-items --input - --actor local --pretty
+
+# 専用ブラウザの停止
+university-fetch browser-stop --pretty
+```
+
+## 締切・時間割・タスク差分
+
+```bash
+university-fetch get-due-items --days 7 --pretty
+university-fetch sweep-due-text --source webclass --course S0001 --pretty
+university-fetch get-timetable --date 2026-12-04 --pretty
+university-fetch diff-tasks --source moodle --course moodle:1001 --input notion-tasks.json --pretty
+```
+
+- `get-due-items` / `sweep-due-text`: 課題・テスト等の正式締切と本文中の期日候補を抽出します。
+- `get-timetable`: WebClass 時間割と `~/.config/university-fetch/timetable.json` の補完・学年暦・教室変更を組み合わせます。
+- `diff-tasks`: 外部タスク一覧（JSON）と LMS 上の活動を読み取り専用で突合します。
+
+### `diff-tasks` 入力 JSON（Notion タスク一覧）の仕様
+
+`university-fetch diff-tasks --input notion-tasks.json`（または `--input -` で標準入力）に渡す JSON は、**呼び出し時点の Notion タスク全件を含む完全なスナップショット**を表す配列です（最大 5,000 件）。差分対象だけを渡すと未登録・取消候補などの判定が不正確になるため、現在のタスクを省略せず渡してください。Notion API への接続は行いません。
+
+- **必須フィールド**:
+  - `url`: HTTPS の Notion ページ URL。ホストは `app.notion.com` / `notion.so` / `www.notion.so` のいずれかで、ユーザー名・パスワード・ポートを含みません。パス末尾は 32 桁の 16 進ページ ID または UUID 形式（`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`）で終わる必要があります。ページ重複は拒否されます。
+  - `title`: 空でない文字列。
+  - `category`: `大学課題` または `試験・小テスト`。
+  - `status`: `未着手` / `進行中` / `完了` / `提出済み` / `差し戻し` / `取り下げ`。
+- **任意フィールド**（文字列または `null`）: `course_code` / `course_name` / `lms_url` / `formal_due_at`。`formal_due_at` は有効な日付またはタイムゾーンを明示した日時（公式締切のみを記載し、計画上の締切は含めない）。`lms_url` は対応する LMS 活動または設定済み授業サイト資料の URL。上記以外の未知のプロパティは拒否されます。
+
+```json
+[
+  {
+    "url": "https://www.notion.so/Sample-Assignment-0123456789abcdef0123456789abcdef",
+    "title": "Sample Assignment 1",
+    "category": "大学課題",
+    "status": "未着手",
+    "course_code": "webclass:S0001",
+    "course_name": "Sample Course",
+    "lms_url": null,
+    "formal_due_at": "2026-12-15T23:59:00+09:00"
+  },
+  {
+    "url": "https://www.notion.so/Sample-Quiz-abcdef01-2345-6789-abcd-ef0123456789",
+    "title": "Sample Quiz 1",
+    "category": "試験・小テスト",
+    "status": "進行中",
+    "course_code": "moodle:9001",
+    "formal_due_at": "2026-12-20"
+  }
+]
+```
+
+### MCP ツール専用の検索・取得（CLI コマンドなし）
+
+以下の 7 操作は **MCP ツール専用** です。`university-fetch` CLI には対応するサブコマンドがなく、`university-fetch-mcp` の MCP ツールとして利用します。
+
+- `search_syllabus` / `get_syllabus_info`: 公開 Web シラバスを検索・詳細取得します。
+- `search_opac` / `get_opac_item`: 法政大学図書館 OPAC を公開検索します（ログイン不要）。
+- `list_faculty_news` / `get_faculty_news_item`: 学部公式サイトのお知らせを取得します。
+- `search_materials`: `~/.config/university-fetch/manifest.json` に記録された取得済み資料を検索します（ネットワーク通信・ファイル書込みなし）。
+
+## 取得済み資料の検索
+
+`search_materials` は **MCP ツール専用** です（CLI サブコマンドはありません）。`~/.config/university-fetch/manifest.json` に記録された取得済み資料のタイトル・ファイル名を検索します（ネットワーク通信・ファイル書込みなし）。
+
+## 科目一覧の差分
+
+```bash
+university-fetch get-course-updates --source webclass --course S0001 --pretty
+```
+
+初回実行時にローカル基準（`~/.config/university-fetch/course-snapshots/`）を作成し、2回目以降に追加・削除・改題・公開状態の変化を候補として返します（LMS 側は変更しません）。
+
+## Hoppii ポータル（メッセージ・Web掲示板）
+
+```bash
+university-fetch list-hoppii-items --source all --pretty
+university-fetch get-hoppii-item --item-id hoppii:bulletin:12345 --pretty
+```
+
+`list-hoppii-items` は既読化せずに一覧を取得します。`get-hoppii-item` は詳細閲覧に伴いサーバー側で既読化される場合があります。
+
+## MCP サーバー設定
+
+標準 MCP プロトコル（`initialize` / `tools/list` / `tools/call`）準拠の stdio サーバーです。認証が必要な LMS 操作（WebClass / Hoppii / CIS Moodle）では、MCP サーバーを起動する前に CLI（`university-fetch login --pretty`）でログインを完了してください。ログイン後に開く専用 CDP ブラウザは、MCP サーバーを `pipe` トランスポートで起動して引き継ぐまで起動したままにしてください。`pipe` への引き継ぎ時には既存の所有 CDP ブラウザからセッション Cookie を自動的に移行し、その所有 CDP ブラウザを自動停止します。引き継ぎずに CLI だけで終える場合は `university-fetch browser-stop` で明示的に停止してください。認証不要・ローカルの MCP ツール（`search_materials` / `search_opac` / `search_syllabus` / `list_faculty_news` など）は事前ログインなしで利用できます。
+
+```json
+{
+  "mcpServers": {
+    "university-fetch": {
+      "command": "university-fetch-mcp",
+      "env": {
+        "UNIVERSITY_FETCH_BROWSER_TRANSPORT": "pipe"
+      }
+    }
+  }
+}
+```
+
+上記の `env: { "UNIVERSITY_FETCH_BROWSER_TRANSPORT": "pipe" }` は長時間起動する MCP サーバー専用です。`pipe` のブラウザは所有プロセス（MCP サーバー）の終了時に閉じられます。CLI コマンドでは既定の `cdp` トランスポートを維持し、`university-fetch login` で開いた専用 CDP ブラウザを、MCP サーバーの `pipe` 引き継ぎ（セッション Cookie を自動的に移行し、所有する専用 CDP ブラウザを自動停止します）または明示的な `university-fetch browser-stop` まで残して、セッションのみの Cookie を保持してください。
+
+公開ツール（19件）:
+
+- `auth_status`, `list_courses`, `list_items`, `resolve_items`, `fetch_items`
+- `get_due_items`, `sweep_due_text`, `get_timetable`, `diff_tasks`
+- **MCP ツール専用（CLI 未提供）**: `get_syllabus_info`, `search_syllabus`, `search_opac`, `get_opac_item`, `list_faculty_news`, `get_faculty_news_item`, `search_materials`
+- `get_course_updates`, `list_hoppii_items`, `get_hoppii_item`
+
+## テスト
+
+```bash
+npm test
+python3 -m unittest discover -s vpn-helper-linux/tests -v
+```
+
+- `npm test`: macOS / Linux 共通の Node.js テストスイート（ブラウザ連携テストを含むため、Playwright Chromium の導入環境で実行）。
+- `python3 -m unittest discover -s vpn-helper-linux/tests -v`: Linux 向け VPN ヘルパー（systemd / AF_UNIX）のテストスイート。**Python 3.11+** が必要（Linux 上で全件実行。macOS などの非 Linux 環境では Linux 固有テストが自動スキップされます）。
+
+## ライセンス
+
+[MIT License](LICENSE)

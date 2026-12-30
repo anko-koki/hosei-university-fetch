@@ -1,0 +1,25 @@
+{
+  "name": "university-fetch",
+  "version": "0.1.0",
+  "description": "Read-only course material retrieval for WebClass, CIS Moodle, and public course sites",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "university-fetch": "./bin/university-fetch.mjs",
+    "university-fetch-mcp": "./bin/university-fetch-mcp.mjs"
+  },
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "scripts": {
+    "setup": "./scripts/install.sh",
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.1.0"
+  },
+  "dependencies": {
+    "cheerio": "^1.2.0",
+    "playwright": "^1.65.1"
+  }
+}
