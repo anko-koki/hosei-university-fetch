@@ -34,6 +34,9 @@ import {
   diffTasks,
   searchMaterials,
   getCourseUpdates,
+  ledgerCheck,
+  getBrief,
+  BRIEF_SECTIONS,
   listHoppiiItems,
   getHoppiiItem,
   UniversityFetchError,
@@ -556,6 +559,31 @@ export const MCP_TOOLS = Object.freeze([
     },
   },
   ...crossReadTools,
+  readOnlyTool("ledger_check",
+    "Check the local fetch ledger manifest offline (no login, no network, read-only). Verifies recorded files by existence, size, and optional SHA-256 hash; returns summary, issues, refetch_item_ids, warnings, and next_steps. missing_only limits returned issues to missing files.",
+    {
+      source: dueProperties.source,
+      course: { type: "string", minLength: 1, description: "Course code or name filter." },
+      verify_hash: { type: "boolean", default: false, description: "Verify recorded SHA-256 hashes of existing files." },
+      missing_only: { type: "boolean", default: false, description: "Only report missing files." },
+    },
+    [],
+    false),
+  readOnlyTool("brief",
+    "Compose a read-only daily summary across timetable, deadlines, unread Hoppii items, and faculty news. Never marks Hoppii items read and never downloads materials.",
+    {
+      date: { ...dateInput, description: "Target date in Asia/Tokyo. Defaults to today." },
+      days: { type: "integer", minimum: 0, maximum: 366, default: 7, description: "Deadline window from date (days ahead, inclusive)." },
+      include: { type: "array", items: { type: "string", enum: BRIEF_SECTIONS }, minItems: 1, description: "Only include these brief sections." },
+      exclude: { type: "array", items: { type: "string", enum: BRIEF_SECTIONS }, minItems: 1, description: "Exclude these brief sections." },
+      unread_only: { type: "boolean", default: true, description: "Only include unread Hoppii items." },
+      include_body: { type: "boolean", default: true, description: "Include deadline body sweep in the due section." },
+      source: dueProperties.source,
+      faculty: { type: "string", enum: NEWS_FACULTIES, description: "Explicit faculty news site (defaults to configured faculty)." },
+      news_max_items: { type: "integer", minimum: 1, maximum: 100, default: 10, description: "Maximum faculty news items." },
+      hoppii_limit: { type: "integer", minimum: 1, maximum: 100, default: 20, description: "Maximum total Hoppii items returned across selected sources (1-100, default 20)" },
+      refresh: { type: "boolean", default: false, description: "Bypass cached pages for Hoppii and faculty news." },
+    }),
 ]);
 
 const ALLOWED_TOOL_NAMES = new Set(MCP_TOOLS.map((t) => t.name));
@@ -581,6 +609,8 @@ const TOOL_HANDLER_NAMES = Object.freeze({
   get_course_updates: "getCourseUpdates",
   list_hoppii_items: "listHoppiiItems",
   get_hoppii_item: "getHoppiiItem",
+  ledger_check: "ledgerCheck",
+  brief: "getBrief",
 });
 
 const DEFAULT_HANDLERS = Object.freeze({
@@ -603,9 +633,11 @@ const DEFAULT_HANDLERS = Object.freeze({
   getCourseUpdates,
   listHoppiiItems,
   getHoppiiItem,
+  ledgerCheck,
+  getBrief,
 });
 
-const HOPPII_TOOLS = new Set(["list_hoppii_items", "get_hoppii_item"]);
+const HOPPII_TOOLS = new Set(["list_hoppii_items", "get_hoppii_item", "brief"]);
 const OPERATIONAL_CONTEXT_KEYS = new Set(["manifestPath", "destRoot", "profileDir", "port", "headed"]);
 
 function isPlainObject(value) {
@@ -793,7 +825,7 @@ function baseContextOverrides(contextOverrides) {
 }
 
 /**
- * Single validated dispatch for all 19 MCP tools. Shared by the MCP server
+ * Single validated dispatch for all 21 MCP tools. Shared by the MCP server
  * and the CLI parity dispatcher so argument validation, defaults, handler
  * invocation, Hoppii sanitization, and returned-result normalization stay
  * identical.
@@ -1045,6 +1077,32 @@ export async function executeValidatedMcpTool(
         ...baseContext,
         ...pick(["manifestPath", "profileDir", "port"]),
         ...updateArgs,
+        ...headedContext,
+      });
+      break;
+    }
+    case "ledger_check": {
+      validateBooleanArgument(args.verify_hash, "verify_hash");
+      validateBooleanArgument(args.missing_only, "missing_only");
+      const ledgerArgs = {};
+      for (const [key, value] of Object.entries(args)) {
+        if (value !== undefined) ledgerArgs[key] = value;
+      }
+      result = await impl({
+        ...pick(["manifestPath", "courseMapPath", "env", "runtimeConfig"]),
+        ...ledgerArgs,
+      });
+      break;
+    }
+    case "brief": {
+      const briefArgs = {};
+      for (const [key, value] of Object.entries(args)) {
+        if (value !== undefined) briefArgs[key] = value;
+      }
+      result = await impl({
+        ...baseContext,
+        ...pick(["manifestPath", "profileDir", "port"]),
+        ...briefArgs,
         ...headedContext,
       });
       break;

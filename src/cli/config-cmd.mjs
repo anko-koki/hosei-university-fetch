@@ -7,6 +7,7 @@ import {
   facultyCodePattern,
   isTemplatePlaceholderValue,
   loadRuntimeConfig,
+  normalizeFollowupHintsConfig,
   normalizeRuntime,
   resolveBrowserConfig,
   resolveCommandAuthSourceConfig,
@@ -349,6 +350,18 @@ function sanitizeAuthSection(authObj) {
   return out;
 }
 
+function sanitizeFollowupHintsSection(raw) {
+  if (raw === undefined || raw === null) return undefined;
+  let normalized;
+  try {
+    normalized = normalizeFollowupHintsConfig(raw);
+  } catch {
+    return undefined;
+  }
+  if (!normalized) return undefined;
+  return sanitizeConfigShowOutput(normalized);
+}
+
 function buildSanitizedRuntimeSnapshot(rawCfg) {
   if (!rawCfg || typeof rawCfg !== "object" || Array.isArray(rawCfg)) return {};
   const clean = {};
@@ -364,6 +377,10 @@ function buildSanitizedRuntimeSnapshot(rawCfg) {
   if (rawCfg.auth !== undefined) {
     const auth = sanitizeAuthSection(rawCfg.auth);
     if (Object.keys(auth).length > 0) clean.auth = auth;
+  }
+  if (rawCfg.followup_hints !== undefined && rawCfg.followup_hints !== null) {
+    const followupHints = sanitizeFollowupHintsSection(rawCfg.followup_hints);
+    if (followupHints !== undefined) clean.followup_hints = followupHints;
   }
   return clean;
 }
@@ -762,6 +779,7 @@ export function runConfigShow({ env = process.env, platform = process.platform }
     facultyCode = null;
   }
 
+  const effectiveFollowupHints = sanitizeFollowupHintsSection(effectiveRaw.followup_hints);
   const effective = {
     ...publicResult({
       base_dir: baseDirInfo.base_dir,
@@ -781,6 +799,7 @@ export function runConfigShow({ env = process.env, platform = process.platform }
       },
     }),
     auth: buildEffectiveAuthForShow({ env, effectiveRaw, backend, warnings }),
+    ...(effectiveFollowupHints !== undefined ? { followup_hints: effectiveFollowupHints } : {}),
   };
 
   const defaults = {

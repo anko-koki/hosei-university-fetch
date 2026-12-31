@@ -44,6 +44,8 @@ import {
   diffTasks,
   searchMaterials,
   getCourseUpdates,
+  ledgerCheck,
+  getBrief,
   listHoppiiItems,
   getHoppiiItem,
   closeMoodleVpnSession,
@@ -77,6 +79,8 @@ const CLI_HANDLERS = {
   diffTasks,
   searchMaterials,
   getCourseUpdates,
+  ledgerCheck,
+  getBrief,
   listHoppiiItems,
   getHoppiiItem,
 };
@@ -100,6 +104,8 @@ const BOOLEAN_FLAGS = new Set([
   "unfetched-only",
   "unread-only",
   "dry-run",
+  "verify-hash",
+  "missing-only",
 ]);
 
 const SHORT_FLAGS = new Map([
@@ -249,9 +255,9 @@ function usageText() {
     "  4. university-fetch courses init --pretty   (or `courses add` non-interactively)",
     "  5. Start `university-fetch-mcp` (recommended env: UNIVERSITY_FETCH_BROWSER_TRANSPORT=pipe)",
     "",
-    "All 19 MCP tools are directly callable via CLI without running an MCP server (same shared core",
+    "All 21 MCP tools are directly callable via CLI without running an MCP server (same shared core",
     "logic; compact JSON by default, --pretty for indented JSON, structured JSON errors + non-zero",
-    "exit codes). All 19 commands also accept --args-file <path|-> with a JSON object matching the",
+    "exit codes). All 21 commands also accept --args-file <path|-> with a JSON object matching the",
     "MCP tool input schema ('-' reads stdin); explicit CLI flags override args-file fields:",
     "",
     "MCP-equivalent commands (kebab-case / snake_case aliases):",
@@ -286,6 +292,8 @@ function usageText() {
     "  university-fetch get-faculty-news-item --faculty <faculty> --source <source> (--item-id <id> | --item_id <id>) [--year <YYYY>] [--refresh] [--cache-dir <dir>] [--args-file <path|->] [--pretty]",
     "  university-fetch search-materials --query <text> [--source <webclass|moodle|site|all>] [--course <course>] [--limit <1..500>] [--ext <ext1,ext2,...>] [--extensions <ext1,ext2,...>] [--since <YYYY-MM-DD|ISO-8601>] [--check-exists] [--manifest <path>] [--course-map <path>] [--args-file <path|->] [--pretty]",
     "  university-fetch get-course-updates [--source <webclass|moodle|site|all>] [--course <code|name>] [--no-commit] [--unfetched-only] [--kinds <csv>] [--args-file <path|->] [--pretty]",
+    "  university-fetch ledger-check [--source <webclass|moodle|site|all>] [--course <code|name>] [--verify-hash] [--missing-only] [--manifest <path>] [--course-map <path>] [--args-file <path|->] [--pretty]",
+    "  university-fetch brief [--date <YYYY-MM-DD>] [--days <0..366>] [--include <csv>] [--exclude <csv>] [--unread-only] [--include-body | --no-body] [--source <webclass|moodle|site|all>] [--faculty <faculty>] [--news-max-items <1..100>] [--hoppii-limit <1..100>] [--refresh] [--profile-dir <dir>] [--browser-port <port>] [--headed] [--vpn-mode <mode>] [--course-sites <path>] [--course-map <path>] [--manifest <path>] [--timetable <path>] [--faculty-code <code>] [--cache-dir <dir>] [--args-file <path|->] [--pretty]",
     "  university-fetch list-hoppii-items [--source <all|messages|bulletin>] [--folder|--message-folder <inbox|sent|trash_inbox|trash_sent|draft>] [--range|--message-range <all|3months|6months>] [--scope|--bulletin-scope <active|history|saved>] [--year <YYYY>] [--max-pages <N>] [--refresh] [--unread-only] [--query <text>] [--limit <1..500>] [--since <YYYY-MM-DD|ISO-8601>] [--args-file <path|->] [--pretty]",
     "  university-fetch get-hoppii-item --item-id <hoppii:msg:ID|hoppii:bulletin:ID> [--source <messages|bulletin>] [--folder|--message-folder <folder>] [--range|--message-range <range>] [--scope|--bulletin-scope <scope>] [--max-pages <N>] [--refresh] [--args-file <path|->] [--pretty]  (note: marks unread Hoppii items as read on the server)",
     "  university-fetch diff-tasks (--input <notion-task-array.json|-> | --args-file <path|->) [--source <webclass|moodle|site|all>] [--course <course>] [--from <date>] [--to <date>] [--pretty]",
@@ -301,12 +309,21 @@ function usageText() {
     "  --dry-run               Plan fetch-items without downloading material files, creating course folders/temporary staging directories, replaying pending journals, or updating manifest.json/.pending (live LMS re-resolution uses the dedicated browser session like resolve_items)",
     "  --no-commit             Compare get-course-updates against the existing snapshot without writing snapshots",
     "  --unfetched-only        Only return items/candidates where already_fetched is false",
-    "  --unread-only           Only return Hoppii items where is_read is false",
+    "  --verify-hash           Verify recorded file SHA-256 hashes in ledger-check (offline; default: false)",
+    "  --missing-only          Only report missing files in ledger-check",
+    "  --date <YYYY-MM-DD>     Target date for brief / get-timetable (default: today in Asia/Tokyo)",
+    "  --days <0..366>         Days ahead for brief deadline window (default: 7)",
+    "  --include <csv>         Comma-separated brief sections to include (timetable,due,hoppii,faculty_news)",
+    "  --exclude <csv>         Comma-separated brief sections to exclude",
+    "  --faculty <faculty>     Faculty news site for list-faculty-news / brief",
+    "  --news-max-items <1..100>  Maximum faculty news items in brief (default: 10)",
+    "  --hoppii-limit <1..100> Maximum total Hoppii items returned across selected sources (1-100, default 20)",
+    "  --unread-only           Only return Hoppii items where is_read is false (brief defaults to true)",
     "  --kinds <csv>           Comma-separated kind filters (list-items / get-course-updates)",
     "  --concurrency <1..6>    Bounded parallel resolve/fetch concurrency (default: 4)",
     "  --input <path|->        Resolved manifest or Notion task JSON file path, or '-' to read from stdin",
-    "  --include-body          Include deadline body sweep for get-due-items (default: true)",
-    "  --no-body               Skip deadline body sweep for get-due-items",
+    "  --include-body          Include deadline body sweep for get-due-items / brief (default: true)",
+    "  --no-body               Skip deadline body sweep for get-due-items / brief",
     "  --include-loan-status   Fetch live OPAC loan status for physical holdings (default: true)",
     "  --no-loan-status        Skip live OPAC loan status lookup",
     "  --limit <1..500>        Maximum number of results for search-materials or list-hoppii-items (total_count and truncated are reported)",
@@ -332,7 +349,7 @@ function usageText() {
     "  --actor <name>          Actor recorded in manifest.json (e.g. antigravity, codex, muse, cli)",
     "  --include-bundles       Also download optional folder ZIP bundles alongside individual files",
     "  --force                 Re-fetch even if item_id is already recorded in manifest.json",
-    "  --refresh               Bypass cached pages for news/Hoppii commands",
+    "  --refresh               Bypass cached pages for news/Hoppii/brief commands",
     `  --manifest <path>       Path to fetch ledger JSON (default: ${displayManifestPath})`,
     `  --profile-dir <dir>     Dedicated Chromium profile dir (default: ${displayProfileDir})`,
     `  --browser-port <port>   Dedicated Chromium local CDP port (default: ${DEFAULT_BROWSER_PORT})`,
@@ -344,7 +361,7 @@ function usageText() {
 
 async function main() {
   const { command, positional, flags } = parseArgs(process.argv.slice(2));
-  const hoppii = /^(?:get|list)[-_]hoppii[-_]items?$/.test(command);
+  const hoppii = /^(?:get|list)[-_]hoppii[-_]items?$/.test(command) || command === "brief";
   let pretty = false;
   let exitCode = 0;
   try {

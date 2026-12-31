@@ -38,6 +38,8 @@ export const MCP_CLI_TOOL_MAP = Object.freeze({
   get_course_updates: "get-course-updates",
   list_hoppii_items: "list-hoppii-items",
   get_hoppii_item: "get-hoppii-item",
+  ledger_check: "ledger-check",
+  brief: "brief",
 });
 
 export const CLI_TO_MCP_TOOL_MAP = Object.freeze(
@@ -70,6 +72,8 @@ const MCP_COMMAND_CATEGORIES = Object.freeze({
   diff_tasks: "tasks",
   search_materials: "materials",
   get_course_updates: "courses",
+  ledger_check: "materials",
+  brief: "summary",
   list_hoppii_items: "hoppii",
   get_hoppii_item: "hoppii",
 });
@@ -458,6 +462,15 @@ const RAW_CLI_COMMAND_FLAGS = {
   "search-materials": [
     "query", "source", "course", "limit", "ext", "extensions", "since", "check-exists",
     "manifest", "course-map", "args-file",
+  ],
+  "ledger-check": [
+    "source", "course", "verify-hash", "missing-only", "manifest", "course-map", "args-file",
+  ],
+  "brief": [
+    "profile-dir", "browser-port", "headed", "vpn-mode", "course-sites", "course-map",
+    "manifest", "timetable", "faculty-code", "cache-dir", "date", "days", "include", "exclude",
+    "unread-only", "include-body", "no-body", "source", "faculty", "news-max-items",
+    "hoppii-limit", "refresh", "args-file",
   ],
   "list-hoppii-items": [
     "profile-dir", "browser-port", "headed", "source", "folder", "range", "scope",
@@ -888,7 +901,7 @@ function cliOnlyDetail(command) {
 }
 
 /**
- * Summary metadata for every CLI command: all 19 MCP-equivalent commands plus
+ * Summary metadata for every CLI command: all 21 MCP-equivalent commands plus
  * every CLI-only command, sorted by canonical command name.
  */
 export function listCliSchemaCommands() {
@@ -1000,7 +1013,9 @@ export function extractToolArgsFromFlags(toolName, flags = {}) {
       continue;
     }
     const strictItemIdsCsv = property === "item_ids" && toolName === "fetch_items";
-    if (property === "kinds" || strictItemIdsCsv) {
+    const strictBriefSectionsCsv =
+      toolName === "brief" && (property === "include" || property === "exclude");
+    if (property === "kinds" || strictItemIdsCsv || strictBriefSectionsCsv) {
       if (strictItemIdsCsv) {
         const aliases = mcpPropertyFlagNames(property);
         const presentAliases = aliases.filter(
@@ -1018,7 +1033,12 @@ export function extractToolArgsFromFlags(toolName, flags = {}) {
       const tokens = found.value.split(",").map((token) => token.trim());
       if (tokens.some((token) => token.length === 0)) {
         const flagLabel = found.presentNames?.[0] ?? property.replaceAll("_", "-");
-        const label = property === "kinds" ? "kinds" : "item IDs";
+        const label =
+          property === "kinds"
+            ? "kinds"
+            : strictBriefSectionsCsv
+              ? "brief sections"
+              : "item IDs";
         throw new UniversityFetchError(
           "INVALID_ARGUMENT",
           `Flag "--${flagLabel}" must be a comma-separated list of non-empty ${label}.`
@@ -1134,6 +1154,11 @@ export function computeMcpCliExitCode(commandOrTool, result) {
   if (tool === "get_syllabus_info") {
     if (isAllFailedResult(tool, result)) return 1;
     if (result?.ok === false || result?.partial) return 2;
+    return 0;
+  }
+  if (tool === "brief") {
+    if (result?.ok === false) return 1;
+    if (result?.partial === true) return 2;
     return 0;
   }
   let exitCode = result?.ok === false ? 1 : result?.partial ? 2 : 0;

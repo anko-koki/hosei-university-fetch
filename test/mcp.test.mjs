@@ -18,6 +18,7 @@ import {
   SessionRequiredError,
   UnmappedCourseError,
   SafetyViolationError,
+  UniversityFetchError,
 } from "../src/core/schema.mjs";
 
 test("MCP initialize negotiates protocolVersion and exposes tools capability", async () => {
@@ -47,7 +48,7 @@ test("MCP initialize negotiates protocolVersion and exposes tools capability", a
   assert.equal(notifRes, null);
 });
 
-test("MCP tools/list exposes exactly the 19 non-interactive tools and excludes login", async () => {
+test("MCP tools/list exposes exactly the 21 non-interactive tools and excludes login", async () => {
   const { handleMessage } = createMcpHandler();
   const res = await handleMessage({
     jsonrpc: "2.0",
@@ -77,9 +78,11 @@ test("MCP tools/list exposes exactly the 19 non-interactive tools and excludes l
     "get_course_updates",
     "list_hoppii_items",
     "get_hoppii_item",
+    "ledger_check",
+    "brief",
   ]);
   assert.equal(names.includes("login"), false);
-  assert.equal(MCP_TOOLS.length, 19);
+  assert.equal(MCP_TOOLS.length, 21);
 
   const updatesTool = res.result.tools.find(tool => tool.name === "get_course_updates");
   assert.deepEqual(updatesTool.annotations, {
@@ -110,6 +113,58 @@ test("MCP tools/list exposes exactly the 19 non-interactive tools and excludes l
   assert.match(searchTool.description, /check_exists/);
   assert.equal(searchTool.annotations.readOnlyHint, true);
   assert.equal(searchTool.annotations.openWorldHint, false);
+
+  const ledgerTool = res.result.tools.find((tool) => tool.name === "ledger_check");
+  assert.deepEqual(ledgerTool.annotations, {
+    readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false,
+  });
+  assert.deepEqual(Object.keys(ledgerTool.inputSchema.properties), [
+    "source", "course", "verify_hash", "missing_only",
+  ]);
+  assert.deepEqual(ledgerTool.inputSchema.properties.source.enum, ["all", "webclass", "moodle", "site"]);
+  assert.equal(ledgerTool.inputSchema.properties.source.default, "all");
+  assert.equal(ledgerTool.inputSchema.properties.course.type, "string");
+  assert.equal(ledgerTool.inputSchema.properties.course.minLength, 1);
+  assert.equal(ledgerTool.inputSchema.properties.verify_hash.type, "boolean");
+  assert.equal(ledgerTool.inputSchema.properties.verify_hash.default, false);
+  assert.equal(ledgerTool.inputSchema.properties.missing_only.type, "boolean");
+  assert.equal(ledgerTool.inputSchema.properties.missing_only.default, false);
+
+  const briefTool = res.result.tools.find((tool) => tool.name === "brief");
+  assert.deepEqual(briefTool.annotations, {
+    readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true,
+  });
+  assert.deepEqual(Object.keys(briefTool.inputSchema.properties), [
+    "date", "days", "include", "exclude", "unread_only", "include_body",
+    "source", "faculty", "news_max_items", "hoppii_limit", "refresh",
+  ]);
+  assert.equal(briefTool.inputSchema.properties.date.format, "date");
+  assert.equal(briefTool.inputSchema.properties.days.minimum, 0);
+  assert.equal(briefTool.inputSchema.properties.days.maximum, 366);
+  assert.equal(briefTool.inputSchema.properties.days.default, 7);
+  assert.deepEqual(briefTool.inputSchema.properties.include.items.enum, [
+    "timetable", "due", "hoppii", "faculty_news",
+  ]);
+  assert.equal(briefTool.inputSchema.properties.include.minItems, 1);
+  assert.deepEqual(briefTool.inputSchema.properties.exclude.items.enum, [
+    "timetable", "due", "hoppii", "faculty_news",
+  ]);
+  assert.equal(briefTool.inputSchema.properties.unread_only.default, true);
+  assert.equal(briefTool.inputSchema.properties.include_body.default, true);
+  assert.deepEqual(briefTool.inputSchema.properties.source.enum, ["all", "webclass", "moodle", "site"]);
+  assert.equal(briefTool.inputSchema.properties.source.default, "all");
+  assert.ok(Array.isArray(briefTool.inputSchema.properties.faculty.enum));
+  assert.equal(briefTool.inputSchema.properties.news_max_items.minimum, 1);
+  assert.equal(briefTool.inputSchema.properties.news_max_items.maximum, 100);
+  assert.equal(briefTool.inputSchema.properties.news_max_items.default, 10);
+  assert.equal(briefTool.inputSchema.properties.hoppii_limit.minimum, 1);
+  assert.equal(briefTool.inputSchema.properties.hoppii_limit.maximum, 100);
+  assert.equal(briefTool.inputSchema.properties.hoppii_limit.default, 20);
+  assert.equal(
+    briefTool.inputSchema.properties.hoppii_limit.description,
+    "Maximum total Hoppii items returned across selected sources (1-100, default 20)"
+  );
+  assert.equal(briefTool.inputSchema.properties.refresh.default, false);
 
   for (const tool of res.result.tools) {
     assert.equal(tool.inputSchema.type, "object");
@@ -366,7 +421,7 @@ test("startStdioMcpServer handles newline-delimited JSON-RPC framing and parse e
   assert.doesNotMatch(JSON.stringify(lines[0]), /TEST_ONLY/);
   assert.deepEqual(lines[1], { jsonrpc: "2.0", id: 1, result: {} });
   assert.equal(lines[2].id, 2);
-  assert.equal(lines[2].result.tools.length, 19);
+  assert.equal(lines[2].result.tools.length, 21);
 });
 
 test("shared MCP dispatch primitives validate arguments, enforce headed=false, and sanitize outputs", async () => {
@@ -584,4 +639,164 @@ test("search_materials MCP forwards limit/extensions/since/check_exists without 
     { query: "x", limit: 1 },
     { manifestPath: "/manifest.json", courseMapPath: "/map.json" },
   ]);
+});
+
+test("ledger_check and brief MCP dispatch pass only provided args with context and sanitize brief output", async () => {
+  let ledgerSeen;
+  const ledgerResult = await executeValidatedMcpTool(
+    "ledger_check",
+    { source: "site", verify_hash: true, missing_only: true },
+    {
+      handlers: { ledgerCheck: (opts) => { ledgerSeen = opts; return { ok: true }; } },
+      contextOverrides: {
+        manifestPath: "/manifest.json",
+        courseMapPath: "/map.json",
+        env: { UF_TEST: "1" },
+        runtimeConfig: { default_faculty_code: "AK" },
+        destRoot: "/dest",
+        profileDir: "/prof",
+        port: 1234,
+        headed: true,
+      },
+    }
+  );
+  assert.equal(ledgerResult.ok, true);
+  assert.deepEqual(ledgerSeen, {
+    manifestPath: "/manifest.json",
+    courseMapPath: "/map.json",
+    env: { UF_TEST: "1" },
+    runtimeConfig: { default_faculty_code: "AK" },
+    source: "site",
+    verify_hash: true,
+    missing_only: true,
+  });
+
+  let ledgerDefaultSeen;
+  await executeValidatedMcpTool("ledger_check", {}, {
+    handlers: { ledgerCheck: (opts) => { ledgerDefaultSeen = opts; return { ok: true }; } },
+  });
+  assert.deepEqual(ledgerDefaultSeen, {});
+
+  let briefSeen;
+  const briefResult = await executeValidatedMcpTool(
+    "brief",
+    { include: ["due"], days: 3, unread_only: false },
+    {
+      handlers: { getBrief: (opts) => { briefSeen = opts; return { ok: true }; } },
+      contextOverrides: {
+        manifestPath: "/manifest.json",
+        profileDir: "/prof",
+        port: 23456,
+        destRoot: "/dest",
+      },
+    }
+  );
+  assert.equal(briefResult.ok, true);
+  assert.deepEqual(briefSeen, {
+    manifestPath: "/manifest.json",
+    profileDir: "/prof",
+    port: 23456,
+    include: ["due"],
+    days: 3,
+    unread_only: false,
+  });
+
+  let briefHeadedSeen;
+  await executeValidatedMcpTool(
+    "brief",
+    {},
+    {
+      handlers: { getBrief: (opts) => { briefHeadedSeen = opts; return { ok: true }; } },
+      contextOverrides: {
+        headed: true,
+        courseMapPath: "/map.json",
+        cacheDir: "/cache",
+        timetablePath: "/tt.json",
+        facultyCode: "AK",
+        vpnMode: "disabled",
+      },
+      enforceHeadedFalse: true,
+    }
+  );
+  assert.equal(briefHeadedSeen.headed, false);
+  assert.equal(briefHeadedSeen.courseMapPath, "/map.json");
+  assert.equal(briefHeadedSeen.cacheDir, "/cache");
+  assert.equal(briefHeadedSeen.timetablePath, "/tt.json");
+  assert.equal(briefHeadedSeen.facultyCode, "AK");
+  assert.equal(briefHeadedSeen.vpnMode, "disabled");
+
+  const sanitized = await executeValidatedMcpTool("brief", {}, {
+    handlers: {
+      getBrief: () => ({
+        ok: true,
+        access_token: "placeholder",
+        items: [{ token: "placeholder", title: "ok" }],
+        pending_path: "/tmp/pending",
+      }),
+    },
+  });
+  assert.equal(sanitized.access_token, "[REDACTED]");
+  assert.equal(sanitized.items[0].token, "[REDACTED]");
+  assert.equal("pending_path" in sanitized, false);
+  assert.equal(sanitized.pending_exists, true);
+
+  assert.throws(
+    () => validateMcpToolArgs("ledger_check", { bogus: true }),
+    (err) => err.code === "INVALID_ARGUMENT" && /Unknown parameter/.test(err.message)
+  );
+  assert.throws(
+    () => validateMcpToolArgs("brief", { bogus: true }),
+    (err) => err.code === "INVALID_ARGUMENT" && /Unknown parameter/.test(err.message)
+  );
+});
+
+test("brief and ledger_check MCP results map ok=false to isError and sanitize Hoppii errors", async () => {
+  const { handleMessage } = createMcpHandler({
+    handlers: {
+      ledgerCheck: () => ({ ok: true }),
+      getBrief: () => ({ ok: true, partial: true, warnings: [] }),
+    },
+  });
+  let res = await handleMessage({
+    jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "ledger_check", arguments: {} },
+  });
+  assert.equal(res.result.isError, false);
+  res = await handleMessage({
+    jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "brief", arguments: {} },
+  });
+  assert.equal(res.result.isError, false);
+
+  const failing = createMcpHandler({
+    handlers: {
+      ledgerCheck: () => ({ ok: false }),
+      getBrief: () => ({ ok: false, partial: false, warnings: [] }),
+    },
+  });
+  res = await failing.handleMessage({
+    jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "ledger_check", arguments: {} },
+  });
+  assert.equal(res.result.isError, true);
+  res = await failing.handleMessage({
+    jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "brief", arguments: {} },
+  });
+  assert.equal(res.result.isError, true);
+  assert.equal(isAllFailedResult("brief", { ok: false, partial: false }), true);
+  assert.equal(isAllFailedResult("brief", { ok: true, partial: true }), false);
+
+  const erroring = createMcpHandler({
+    handlers: {
+      getBrief: () => {
+        throw new UniversityFetchError("HOPPII_REQUEST_ERROR", "failed", {
+          warnings: [{ access_token: "placeholder" }],
+        });
+      },
+    },
+  });
+  res = await erroring.handleMessage({
+    jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "brief", arguments: {} },
+  });
+  assert.equal(res.result.isError, true);
+  const payload = JSON.parse(res.result.content[0].text);
+  assert.equal(payload.error.code, "HOPPII_REQUEST_ERROR");
+  assert.equal(JSON.stringify(payload).includes("placeholder"), false);
 });

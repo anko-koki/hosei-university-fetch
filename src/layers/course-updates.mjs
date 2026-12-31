@@ -3,6 +3,8 @@ import { DedicatedBrowser } from "../browser/context.mjs";
 import { loadCourseFolderConfig, matchesCourseCode } from "../core/config.mjs";
 import { resolveSnapshotDir, assertSnapshotDirAllowed, commitCourseSnapshot, courseSnapshotPath, readCourseSnapshot } from "../core/course-snapshots.mjs";
 import { isAlreadyFetched, loadLedger } from "../core/ledger.mjs";
+import { buildNextSteps } from "../core/next-steps.mjs";
+import { loadRuntimeConfig } from "../core/runtime-config.mjs";
 import { CourseNotFoundError, hasIncompleteListing, SOURCES, UniversityFetchError } from "../core/schema.mjs";
 import { normalizeSearchText } from "../core/text.mjs";
 import { redactText } from "../core/redact.mjs";
@@ -159,7 +161,7 @@ function courseReaders(getBrowser, vpnFallback, { courseMapPath, courseSitesPath
 }
 
 export async function getCourseUpdates({
-  source = "all", course, manifestPath, courseMapPath, courseSitesPath, snapshotDir, env, runtimeConfig, vpnMode: mode, probe, vpnFallback: fallback, profileDir, port, headed = false, pythonBin,
+  source = "all", course, manifestPath, courseMapPath, courseSitesPath, snapshotDir, env, runtimeConfig: runtimeConfigInput, vpnMode: mode, probe, vpnFallback: fallback, profileDir, port, headed = false, pythonBin,
   no_commit, noCommit: noCommitOption, unfetched_only, unfetchedOnly: unfetchedOnlyOption, kinds,
 } = {}, {
   readers: suppliedReaders, now = () => new Date(), vpnFallback = fallback ?? withMoodleVpnFallback, mappings,
@@ -173,6 +175,7 @@ export async function getCourseUpdates({
   const noCommit = validateBooleanOption(noCommitOption !== undefined ? noCommitOption : no_commit, "no_commit");
   const unfetchedOnly = validateBooleanOption(unfetchedOnlyOption !== undefined ? unfetchedOnlyOption : unfetched_only, "unfetched_only");
   const kindsFilter = validateKinds(kinds);
+  const runtimeConfig = runtimeConfigInput ?? loadRuntimeConfig({ env }).data;
 
   snapshotDir = assertSnapshotDirAllowed(snapshotDir ?? resolveSnapshotDir(env));
   const config = { env, runtimeConfig, mode, probe };
@@ -270,6 +273,12 @@ export async function getCourseUpdates({
         (!unfetchedOnly || candidate.already_fetched === false) &&
         (kindsFilter === undefined || kindsFilter.has(candidate.kind)))
     : candidates;
+  const fetchItemIds = filteredCandidates
+    .filter(candidate =>
+      candidate.already_fetched === false &&
+      !["removed", "became_unavailable"].includes(candidate.kind) &&
+      candidate.available === true)
+    .map(candidate => candidate.item_id);
   return {
     ok, partial: ok && ((failedAny && updatedAny) || incompleteRosterAny),
     ...(noCommit ? { committed: false } : {}),
@@ -277,5 +286,6 @@ export async function getCourseUpdates({
     ...(hasCandidateFilter ? { total_candidates: totalCandidates } : {}),
     candidates: filteredCandidates, warnings,
     timings_ms: { total_ms: Math.round(performance.now() - startedAt) },
+    next_steps: buildNextSteps({ command: "get_course_updates", fetchItemIds, runtimeConfig, env }),
   };
 }

@@ -102,6 +102,10 @@ function mergeRuntime(base, overrides, schema = sections, options = {}) {
   const fields = Object.entries(overrides).filter(([, value]) =>
     value != null && (typeof value !== "string" || value.trim()));
   const result = { ...inherited, ...Object.fromEntries(fields) };
+  if (schema === sections && overrides.followup_hints !== undefined) {
+    delete result.followup_hints;
+    if (overrides.followup_hints !== null) result.followup_hints = overrides.followup_hints;
+  }
   for (const [key, children] of Object.entries(schema)) {
     if (overrides[key]) result[key] = mergeRuntime(base[key] ?? {}, overrides[key], children, options);
   }
@@ -312,12 +316,155 @@ export function assertNoPasswordLikeKeys(cfg) {
   }
 }
 
+const FOLLOWUP_HINTS_KEYS = new Set(["mode", "disable_default_external_checks", "items"]);
+const FOLLOWUP_HINTS_ITEM_KEYS = new Set([
+  "id", "kind", "priority", "channel", "commands", "title", "message", "suggested_command",
+]);
+const FOLLOWUP_HINTS_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const FOLLOWUP_HINTS_KINDS = Object.freeze(["external_check", "custom_hint"]);
+const FOLLOWUP_HINTS_PRIORITIES = Object.freeze(["high", "medium", "low"]);
+const FOLLOWUP_HINT_MESSAGE_FORBIDDEN_CONTROL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
+export const RESERVED_FETCH_SUGGESTION_IDS = Object.freeze([
+  "refetch_ledger_issues",
+  "fetch_unfetched_updates",
+]);
+export const NEXT_STEP_COMMANDS = Object.freeze(["brief", "ledger_check", "get_due_items", "get_course_updates"]);
+export const DEFAULT_EXTERNAL_CHECK_COMMANDS = Object.freeze(["brief", "get_due_items", "get_course_updates"]);
+
+function invalidFollowupHints(message) {
+  throw new UniversityFetchError("RUNTIME_CONFIG_INVALID", `Invalid followup_hints configuration: ${message}`);
+}
+
+function normalizeFollowupHintCommand(value) {
+  return value.trim().toLowerCase().replace(/-/g, "_");
+}
+
+export function normalizeFollowupHintsConfig(raw) {
+  if (raw === undefined || raw === null) return null;
+  assertNoPasswordLikeKeys({ followup_hints: raw });
+  if (!isPlainObject(raw)) invalidFollowupHints("must be a plain object.");
+  for (const key of Object.keys(raw)) {
+    if (!FOLLOWUP_HINTS_KEYS.has(key)) invalidFollowupHints(`unknown key "${key}".`);
+  }
+  let mode = "append";
+  if (raw.mode !== undefined) {
+    if (raw.mode !== "append" && raw.mode !== "replace") {
+      invalidFollowupHints('"mode" must be "append" or "replace".');
+    }
+    mode = raw.mode;
+  }
+  let disableDefaultExternalChecks = false;
+  if (raw.disable_default_external_checks !== undefined) {
+    if (typeof raw.disable_default_external_checks !== "boolean") {
+      invalidFollowupHints('"disable_default_external_checks" must be a boolean.');
+    }
+    disableDefaultExternalChecks = raw.disable_default_external_checks;
+  }
+  const items = [];
+  if (raw.items !== undefined) {
+    if (!Array.isArray(raw.items)) invalidFollowupHints('"items" must be an array.');
+    if (raw.items.length > 20) invalidFollowupHints('"items" must contain at most 20 entries.');
+    const seenIds = new Set();
+    for (let index = 0; index < raw.items.length; index++) {
+      const entry = raw.items[index];
+      const where = `items[${index}]`;
+      if (!isPlainObject(entry)) invalidFollowupHints(`${where} must be a plain object.`);
+      for (const key of Object.keys(entry)) {
+        if (!FOLLOWUP_HINTS_ITEM_KEYS.has(key)) invalidFollowupHints(`${where} has unknown key "${key}".`);
+      }
+      let id;
+      if (entry.id === undefined) {
+        id = `custom_hint_${index + 1}`;
+      } else {
+        if (typeof entry.id !== "string" || !FOLLOWUP_HINTS_ID_RE.test(entry.id)) {
+          invalidFollowupHints(`${where}.id must match /^[a-z0-9][a-z0-9_-]{0,63}$/.`);
+        }
+        id = entry.id;
+      }
+      if (RESERVED_FETCH_SUGGESTION_IDS.includes(id)) {
+        invalidFollowupHints(`${where}.id is reserved for built-in fetch suggestions.`);
+      }
+      if (seenIds.has(id)) invalidFollowupHints(`${where}.id duplicates another hint id.`);
+      seenIds.add(id);
+      let kind = "custom_hint";
+      if (entry.kind !== undefined) {
+        if (!FOLLOWUP_HINTS_KINDS.includes(entry.kind)) {
+          invalidFollowupHints(`${where}.kind must be one of: ${FOLLOWUP_HINTS_KINDS.join(", ")}.`);
+        }
+        kind = entry.kind;
+      }
+      let priority = "medium";
+      if (entry.priority !== undefined) {
+        if (!FOLLOWUP_HINTS_PRIORITIES.includes(entry.priority)) {
+          invalidFollowupHints(`${where}.priority must be one of: ${FOLLOWUP_HINTS_PRIORITIES.join(", ")}.`);
+        }
+        priority = entry.priority;
+      }
+      let channel;
+      if (entry.channel !== undefined) {
+        if (typeof entry.channel !== "string") invalidFollowupHints(`${where}.channel must be a string.`);
+        const trimmed = entry.channel.trim();
+        if (!trimmed || trimmed.length > 64 || CONTROL_CHAR_RE.test(entry.channel)) {
+          invalidFollowupHints(`${where}.channel must be 1-64 characters without control characters.`);
+        }
+        channel = trimmed;
+      }
+      let commands = ["all"];
+      if (entry.commands !== undefined) {
+        if (!Array.isArray(entry.commands) || entry.commands.length === 0) {
+          invalidFollowupHints(`${where}.commands must be a non-empty array.`);
+        }
+        const normalized = [];
+        for (const command of entry.commands) {
+          if (typeof command !== "string") invalidFollowupHints(`${where}.commands must contain strings.`);
+          const value = normalizeFollowupHintCommand(command);
+          if (value !== "all" && !NEXT_STEP_COMMANDS.includes(value)) {
+            invalidFollowupHints(`${where}.commands contains an unknown command.`);
+          }
+          if (!normalized.includes(value)) normalized.push(value);
+        }
+        commands = normalized;
+      }
+      if (typeof entry.title !== "string") invalidFollowupHints(`${where}.title is required and must be a string.`);
+      const title = entry.title.trim();
+      if (!title || title.length > 200 || CONTROL_CHAR_RE.test(entry.title)) {
+        invalidFollowupHints(`${where}.title must be 1-200 characters without control characters.`);
+      }
+      if (typeof entry.message !== "string") invalidFollowupHints(`${where}.message is required and must be a string.`);
+      const message = entry.message.trim();
+      if (!message || message.length > 1000 ||
+          FOLLOWUP_HINT_MESSAGE_FORBIDDEN_CONTROL_RE.test(entry.message)) {
+        invalidFollowupHints(`${where}.message must be 1-1000 characters without disallowed control characters.`);
+      }
+      let suggestedCommand;
+      if (entry.suggested_command !== undefined) {
+        if (typeof entry.suggested_command !== "string") {
+          invalidFollowupHints(`${where}.suggested_command must be a string.`);
+        }
+        const trimmed = entry.suggested_command.trim();
+        if (!trimmed || trimmed.length > 500 || CONTROL_CHAR_RE.test(entry.suggested_command)) {
+          invalidFollowupHints(`${where}.suggested_command must be 1-500 characters without control characters.`);
+        }
+        suggestedCommand = trimmed;
+      }
+      items.push({
+        id, kind, priority,
+        ...(channel !== undefined ? { channel } : {}),
+        commands, title, message,
+        ...(suggestedCommand !== undefined ? { suggested_command: suggestedCommand } : {}),
+      });
+    }
+  }
+  return { mode, disable_default_external_checks: disableDefaultExternalChecks, items };
+}
+
 export function validateRuntime(cfg, schema = sections) {
   if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) invalidRuntime();
   for (const [key, children] of Object.entries(schema)) {
     if (cfg[key] !== undefined) validateRuntime(cfg[key], children);
   }
   if (schema !== sections) return;
+  if (cfg.followup_hints !== undefined) normalizeFollowupHintsConfig(cfg.followup_hints);
   for (const value of [cfg.base_dir, cfg.cache_dir, cfg.python_bin, cfg.vpn_socket_path, cfg.vpn?.socket_path,
     cfg.vpn?.cert_pin_path, cfg.vpn?.keychain_service, cfg.auth?.oci_python, cfg.oci_python]) {
     if (value != null && (typeof value !== "string" || value.includes("\0"))) invalidRuntime();

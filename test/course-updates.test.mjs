@@ -47,6 +47,64 @@ test("first successful listing creates a course baseline and a repeat produces n
   assert.deepEqual(snapshot.items.keep, { title: "教材", available: true, first_seen_at: first });
 });
 
+test("next_steps fetch suggestion only includes new candidates with a fetchable URL", async t => {
+  const fetchable = item("site:C1023:aaaaaaaaaaaa", "通常教材");
+  const invisible = item("site:C1023:bbbbbbbbbbbb", "限定公開", "", "file");
+  const label = item("site:C1023:cccccccccccc", "ラベル", "", "label");
+  let listed = [];
+  const { run } = await fixture(t, () => listing(...listed));
+  await run(first);
+  listed = [fetchable, invisible, label];
+  const result = await run(second);
+  assert.deepEqual(
+    result.candidates.map(candidate => [candidate.item_id, candidate.kind, candidate.available]).sort(),
+    [
+      [fetchable.item_id, "added", true],
+      [invisible.item_id, "added", false],
+      [label.item_id, "added", null],
+    ].sort()
+  );
+  const suggestion = result.next_steps.find(step => step.kind === "fetch_suggestion");
+  assert.ok(suggestion);
+  assert.deepEqual(suggestion.item_ids, [fetchable.item_id]);
+  assert.equal(suggestion.item_ids.includes(invisible.item_id), false);
+  assert.equal(suggestion.item_ids.includes(label.item_id), false);
+});
+
+test("invalid runtime config fails before reading course updates", async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "university-fetch-updates-runtime-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const runtimePath = path.join(dir, "runtime.json");
+  await writeFile(runtimePath, JSON.stringify({ followup_hints: { mode: "invalid" } }));
+  const env = {
+    HOME: path.join(dir, "home"),
+    UNIVERSITY_FETCH_CONFIG_DIR: path.join(dir, "config"),
+    UNIVERSITY_FETCH_CACHE_DIR: path.join(dir, "cache"),
+    UNIVERSITY_FETCH_RUNTIME_CONFIG: runtimePath,
+  };
+  let rosterCalled = false;
+  const readers = {
+    site: {
+      roster: () => {
+        rosterCalled = true;
+        return { courses: [], warnings: [] };
+      },
+      list: () => listing(),
+    },
+  };
+  await assert.rejects(
+    () => getCourseUpdates({
+      source: "site",
+      snapshotDir: path.join(dir, "snapshots"),
+      manifestPath: path.join(dir, "manifest.json"),
+      courseMapPath: fixtureMapPath,
+      env,
+    }, { readers }),
+    { code: "RUNTIME_CONFIG_INVALID" }
+  );
+  assert.equal(rosterCalled, false);
+});
+
 test("lists additions, removals, renames and visible-link changes with ledger and timestamp evidence", async t => {
   let listed = listing(item("rename", "旧題"), item("remove", "削除"), item("unlock", "公開", ""),
     item("lock", "非公開"), item("label", "ラベル", "", "label"));

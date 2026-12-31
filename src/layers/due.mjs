@@ -9,6 +9,8 @@ import { courseMapping, loadCourseFolderConfig, matchesCourseCode, taskCourseCod
 import { mapWithConcurrency } from "../core/concurrency.mjs";
 import { buildStableItemId, lmsActivityKey } from "../core/id.mjs";
 import { loadLedger } from "../core/ledger.mjs";
+import { buildNextSteps } from "../core/next-steps.mjs";
+import { loadRuntimeConfig } from "../core/runtime-config.mjs";
 import { LMS_SOURCES, SOURCES, UniversityFetchError } from "../core/schema.mjs";
 import { isLikelyNetworkError, prepareSources, vpnWarning, withMoodleVpnFallback } from "../core/vpn.mjs";
 import { listMoodleCourses, listMoodleItemsWithPage } from "../sources/moodle.mjs";
@@ -553,6 +555,7 @@ export function mergeCandidates(candidates) {
 export async function collectDue(args = {}, {
   taskScan = false, now = new Date(), vpnFallback = args.vpnFallback ?? withMoodleVpnFallback, sweepOnly = false,
 } = {}) {
+  const runtimeConfig = args.runtimeConfig ?? loadRuntimeConfig({ env: args.env }).data;
   const startedAt = performance.now();
   const audit = operationAudit();
   const timings = Object.create(null);
@@ -569,7 +572,7 @@ export async function collectDue(args = {}, {
   }
   const today = tokyoDate(now);
   const { source, course, from, to, year, term, sweep } = optionsFor(args, today);
-  const { env, runtimeConfig, profileDir, port, headed, vpnMode: mode, probe, pythonBin } = args;
+  const { env, profileDir, port, headed, vpnMode: mode, probe, pythonBin } = args;
   const config = { env, runtimeConfig, mode, probe };
   const sources = await prepareSources(source, SOURCES, config, vpnFallback);
   if (source === "moodle") await vpnFallback.preflight?.(config);
@@ -777,7 +780,10 @@ export async function collectDue(args = {}, {
 }
 
 export async function getDueItems(args, options) {
-  const { today, now, from, to, year, term, confirmed, candidates, coverage, warnings, metrics } = await collectDue(args, options);
+  const input = args ?? {};
+  const runtimeConfig = input.runtimeConfig ?? loadRuntimeConfig({ env: input.env }).data;
+  const dueArgs = { ...input, runtimeConfig };
+  const { today, now, from, to, year, term, confirmed, candidates, coverage, warnings, metrics } = await collectDue(dueArgs, options);
   const by_deadline = { overdue: [], today: [], tomorrow: [], within_7_days: [], later: [] };
   const by_course = Object.create(null);
   for (const item of confirmed) {
@@ -788,11 +794,16 @@ export async function getDueItems(args, options) {
     by_deadline[bucket].push(item);
     (by_course[item.canonical_course_code] ??= []).push(item);
   }
-  return { ok: true, timezone: "Asia/Tokyo", today, from, to, year, term, by_deadline, by_course, candidates, coverage, warnings, metrics };
+  return {
+    ok: true, timezone: "Asia/Tokyo", today, from, to, year, term, by_deadline, by_course, candidates, coverage, warnings, metrics,
+    next_steps: buildNextSteps({ command: "get_due_items", runtimeConfig, env: input.env }),
+  };
 }
 
 export async function sweepDueText(args) {
+  const input = args ?? {};
+  const runtimeConfig = input.runtimeConfig ?? loadRuntimeConfig({ env: input.env }).data;
   const { today, from, to, year, term, candidates, coverage, warnings, metrics } =
-    await collectDue({ ...args, include_body: true }, { sweepOnly: true });
+    await collectDue({ ...input, runtimeConfig, include_body: true }, { sweepOnly: true });
   return { ok: true, timezone: "Asia/Tokyo", today, from, to, year, term, candidates, coverage, warnings, metrics };
 }

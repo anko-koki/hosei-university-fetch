@@ -47,6 +47,8 @@ const CLI_MCP_PARITY = [
   ["get_course_updates", "get-course-updates"],
   ["list_hoppii_items", "list-hoppii-items"],
   ["get_hoppii_item", "get-hoppii-item"],
+  ["ledger_check", "ledger-check"],
+  ["brief", "brief"],
 ];
 
 const STUB_SOURCE = `#!/usr/bin/env node
@@ -431,9 +433,9 @@ function collectReadmeVariants() {
   return variants;
 }
 
-test("README architecture: documents 19 tools / 7 domains, local per-user execution, and read-only exceptions", () => {
+test("README architecture: documents 21 tools / 7 domains, local per-user execution, and read-only exceptions", () => {
   for (const { label, text } of collectReadmeVariants()) {
-    assert.match(text, /全 19 ツール・7 系統/, `${label} must state all 19 tools / 7 domains`);
+    assert.match(text, /全 21 ツール・7 系統/, `${label} must state all 21 tools / 7 domains`);
     for (const domain of [
       "認証・環境状態",
       "LMS 科目・資料取得",
@@ -557,7 +559,7 @@ test("README freshness: no stale tool counts / MCP-only claims and every bash bl
     ["stale MCP-required claim", /MCP サーバーが必須|MCP が必須|MCP のみで(?:利用|動作)|MCP ツールのみ/],
     ["stale historical MCP-only wording", /従来は MCP ツールのみ/],
     ["stale unconditional login wording", /初回ログインは必ず CLI/],
-    ["stale tool count", /(?:17|18|20|21)\s*(?:個|件)の MCP ツール|MCP 全 (?:17|18|20|21) /],
+    ["stale tool count", /(?:17|18|19|20|22)\s*(?:個|件)の MCP ツール|MCP 全 (?:17|18|19|20|22) /],
     ["stale domain count", /(?:6|8)\s*系統/],
     ["stale bundled VPN helper path", /vpn-helper-linux/],
     ["stale Node.js >= 22 minimum", /Node\.js >= 22(?![.0-9])/],
@@ -618,8 +620,8 @@ test("P5R5-F10: README pipes resolve-items into fetch-items --input - without pr
   );
 });
 
-test("CLI-MCP parity: public README documents all 19 MCP tools with canonical CLI commands and no stale MCP-only claims", () => {
-  assert.equal(CLI_MCP_PARITY.length, 19);
+test("CLI-MCP parity: public README documents all 21 MCP tools with canonical CLI commands and no stale MCP-only claims", () => {
+  assert.equal(CLI_MCP_PARITY.length, 21);
   const lines = readmeText.split(/\r?\n/);
   for (const [tool, command] of CLI_MCP_PARITY) {
     const row = lines.find(
@@ -630,14 +632,14 @@ test("CLI-MCP parity: public README documents all 19 MCP tools with canonical CL
     );
     assert.ok(
       row,
-      `README must map MCP tool ${tool} to CLI command ${command} in the 19-tool parity table`
+      `README must map MCP tool ${tool} to CLI command ${command} in the 21-tool parity table`
     );
     assert.ok(
       readmeText.includes(`university-fetch ${command}`),
       `README must include a CLI usage example for ${command}`
     );
   }
-  assert.match(readmeText, /MCP 全 19 ツール ↔ CLI コマンド完全対応表/);
+  assert.match(readmeText, /MCP 全 21 ツール ↔ CLI コマンド完全対応表/);
   assert.match(readmeText, /snake_case/);
   assert.match(readmeText, /ログイン/);
   assert.match(readmeText, /読み取り専用/);
@@ -647,6 +649,20 @@ test("CLI-MCP parity: public README documents all 19 MCP tools with canonical CL
     /MCP ツール専用|CLI コマンドなし|CLI 未提供|CLI サブコマンドはありません|CLI サブコマンドなし/
   );
   assert.doesNotMatch(readmeText, /AGENT_USAGE\.md|DESIGN\.md|oracle-free|MIGRATE_ORACLE/);
+});
+
+test("README documents ledger-check, brief, next_steps, and followup_hints", () => {
+  for (const { label, text } of collectReadmeVariants()) {
+    for (const token of [
+      "ledger_check", "ledger-check", "brief", "next_steps", "followup_hints",
+      "--verify-hash", "--missing-only", "--include <csv>", "--exclude <csv>",
+      "--news-max-items", "--hoppii-limit",
+    ]) {
+      assert.ok(text.includes(token), `${label} must document ${token}`);
+    }
+    assert.match(text, /完全オフライン/);
+    assert.match(text, /既読化ゼロ/);
+  }
 });
 
 test("CLI-MCP parity: public README documents CLI search sections, --args-file, detail_args piping, and MCP-less Codex usage", () => {
@@ -697,7 +713,7 @@ test("CLI-MCP parity: every bash code block in public README (including exported
   }
 });
 
-test("CLI-MCP parity: private README.md and AGENT_USAGE.md document 19-tool parity, agent conventions, and safety boundaries", (t) => {
+test("CLI-MCP parity: private README.md and AGENT_USAGE.md document 21-tool parity, agent conventions, and safety boundaries", (t) => {
   if (!IS_SOURCE_REPO) {
     t.skip("private README.md / AGENT_USAGE.md are not exported to the public snapshot");
     return;

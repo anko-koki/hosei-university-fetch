@@ -55,6 +55,8 @@ const HANDLER_KEY = {
   get_course_updates: "getCourseUpdates",
   list_hoppii_items: "listHoppiiItems",
   get_hoppii_item: "getHoppiiItem",
+  ledger_check: "ledgerCheck",
+  brief: "getBrief",
 };
 
 function toolByName(name) {
@@ -118,14 +120,14 @@ async function runCliBatches(argLists, batchSize = 4) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Strict 19-tool 1:1 drift-prevention lock
+// 1. Strict 21-tool 1:1 drift-prevention lock
 // ---------------------------------------------------------------------------
-test("parity drift lock: exact 19-tool bijection between MCP_TOOLS and CLI command map", () => {
+test("parity drift lock: exact 21-tool bijection between MCP_TOOLS and CLI command map", () => {
   const toolNames = MCP_TOOLS.map((tool) => tool.name);
-  assert.equal(toolNames.length, 19);
+  assert.equal(toolNames.length, 21);
   assert.deepEqual(Object.keys(MCP_CLI_TOOL_MAP), toolNames);
-  assert.equal(Object.keys(MCP_CLI_TOOL_MAP).length, 19);
-  assert.equal(Object.keys(CLI_TO_MCP_TOOL_MAP).length, 19);
+  assert.equal(Object.keys(MCP_CLI_TOOL_MAP).length, 21);
+  assert.equal(Object.keys(CLI_TO_MCP_TOOL_MAP).length, 21);
 
   for (const [tool, command] of Object.entries(MCP_CLI_TOOL_MAP)) {
     assert.equal(command, tool.replaceAll("_", "-"), `${tool} canonical CLI command`);
@@ -140,9 +142,9 @@ test("parity drift lock: exact 19-tool bijection between MCP_TOOLS and CLI comma
     const snake = resolveMcpCommand(tool);
     assert.equal(snake.tool, tool);
     assert.equal(snake.canonicalCommand, command);
-    assert.equal(snake.alias, "snake_case");
+    assert.equal(snake.alias, tool === command ? "kebab-case" : "snake_case");
   }
-  assert.equal(KNOWN_MCP_COMMANDS.size, 38);
+  assert.equal(KNOWN_MCP_COMMANDS.size, 41);
   assert.equal(resolveMcpCommand("not-a-tool"), null);
 });
 
@@ -213,15 +215,15 @@ test("parity drift lock: every MCP inputSchema property maps to a CLI flag and -
   }
 });
 
-test("schema registry bijection: all 19 MCP commands + 10 CLI-only commands match MCP_TOOLS and CLI_COMMAND_FLAGS", () => {
+test("schema registry bijection: all 21 MCP commands + 10 CLI-only commands match MCP_TOOLS and CLI_COMMAND_FLAGS", () => {
   // Mirrors bin/university-fetch.mjs KNOWN_COMMANDS = CLI_ONLY_COMMANDS + KNOWN_MCP_COMMANDS.
   const expectedKnownCommands = new Set([...CLI_ONLY_COMMANDS, ...KNOWN_MCP_COMMANDS]);
   const expectedCanonicalCommands = new Set([
     ...CLI_ONLY_COMMANDS,
     ...Object.values(MCP_CLI_TOOL_MAP),
   ]);
-  assert.equal(expectedKnownCommands.size, 48);
-  assert.equal(expectedCanonicalCommands.size, 29);
+  assert.equal(expectedKnownCommands.size, 51);
+  assert.equal(expectedCanonicalCommands.size, 31);
   assert.equal(CLI_ONLY_COMMANDS.size, 10);
   assert.deepEqual(
     new Set(CLI_ONLY_COMMANDS),
@@ -238,10 +240,10 @@ test("schema registry bijection: all 19 MCP commands + 10 CLI-only commands matc
   );
 
   const summaries = listCliSchemaCommands();
-  assert.equal(summaries.length, 29);
-  assert.equal(new Set(summaries.map((entry) => entry.command)).size, 29);
+  assert.equal(summaries.length, 31);
+  assert.equal(new Set(summaries.map((entry) => entry.command)).size, 31);
   assert.deepEqual(new Set(summaries.map((entry) => entry.command)), expectedCanonicalCommands);
-  assert.equal(summaries.filter((entry) => entry.mcp_tool !== null).length, 19);
+  assert.equal(summaries.filter((entry) => entry.mcp_tool !== null).length, 21);
   assert.equal(summaries.filter((entry) => entry.mcp_tool === null).length, 10);
   // Every KNOWN_MCP_COMMANDS alias (kebab and snake) resolves to the same detail.
   for (const alias of KNOWN_MCP_COMMANDS) {
@@ -561,13 +563,14 @@ test("extractToolArgsFromFlags maps search-materials new flags and rejects inval
   }
 });
 
-test("usageText lists all 19 kebab and snake aliases, --args-file, --concurrency, and direct CLI parity note", () => {
+test("usageText lists all 21 kebab and snake aliases, --args-file, --concurrency, and direct CLI parity note", () => {
   const res = runCli(["--help"]);
   assert.equal(res.status, 0);
   for (const [tool, command] of Object.entries(MCP_CLI_TOOL_MAP)) {
     assert.ok(res.stdout.includes(`university-fetch ${command}`), `missing usage line for ${command}`);
     assert.ok(res.stdout.includes(`${command} / ${tool}`), `missing alias listing for ${tool}`);
   }
+  assert.match(res.stdout, /All 21 MCP tools/);
   assert.match(res.stdout, /--args-file <path\|->/);
   assert.match(res.stdout, /--concurrency <1\.\.6>/);
   assert.match(res.stdout, /without running an MCP server/);
@@ -579,9 +582,18 @@ test("usageText lists all 19 kebab and snake aliases, --args-file, --concurrency
   assert.match(res.stdout, /--ext <ext1,ext2,\.\.\.>/);
   assert.match(res.stdout, /--since <YYYY-MM-DD\|ISO-8601>/);
   assert.match(res.stdout, /--check-exists/);
+  assert.match(res.stdout, /--verify-hash/);
+  assert.match(res.stdout, /--missing-only/);
+  assert.match(res.stdout, /--include <csv>/);
+  assert.match(res.stdout, /--exclude <csv>/);
+  assert.match(res.stdout, /--news-max-items/);
+  assert.match(res.stdout, /--hoppii-limit/);
+  assert.match(res.stdout, /Maximum total Hoppii items returned across selected sources \(1-100, default 20\)/);
+  assert.match(res.stdout, /university-fetch ledger-check/);
+  assert.match(res.stdout, /university-fetch brief/);
 });
 
-test("all 19 kebab-case commands and snake_case aliases are accepted by the CLI", async () => {
+test("all 21 kebab-case commands and snake_case aliases are accepted by the CLI", async () => {
   const commands = [];
   for (const [tool, command] of Object.entries(MCP_CLI_TOOL_MAP)) {
     commands.push(command, tool);
@@ -694,7 +706,7 @@ test("stripPendingPath and formatCliErrorPayload never leak pending_path and pre
 });
 
 // ---------------------------------------------------------------------------
-// 3. In-process dispatch parity across all 19 tools with injected handlers
+// 3. In-process dispatch parity across all 21 tools with injected handlers
 // ---------------------------------------------------------------------------
 test("dispatch parity: auth_status, list_courses, list_items, resolve_items, fetch_items", async () => {
   // auth_status
@@ -1456,6 +1468,123 @@ test("dispatch parity: list_faculty_news, get_faculty_news_item, list_hoppii_ite
   );
 });
 
+test("dispatch parity: ledger_check and brief with strict brief section CSV and exit codes", async () => {
+  let calls = [];
+  const record = (name) => async (...args) => {
+    calls.push([name, args]);
+    return { ok: true, tool: name, args };
+  };
+
+  calls = [];
+  await dispatchMcpParityCommand({
+    command: "ledger-check",
+    args: { source: "site", verify_hash: false, course: "C1023" },
+    flags: { "verify-hash": true, "missing-only": "true", source: "webclass" },
+    manifestPath: "/manifest.json",
+    overrides: {
+      courseMapPath: "/map.json",
+      env: { UF_TEST: "1" },
+      runtimeConfig: { default_faculty_code: "AK" },
+      destRoot: "/dest",
+    },
+    handlers: { ledgerCheck: record("ledger_check") },
+  });
+  assert.equal(calls[0][0], "ledger_check");
+  assert.deepEqual(calls[0][1][0], {
+    manifestPath: "/manifest.json",
+    courseMapPath: "/map.json",
+    env: { UF_TEST: "1" },
+    runtimeConfig: { default_faculty_code: "AK" },
+    source: "webclass",
+    verify_hash: true,
+    missing_only: true,
+    course: "C1023",
+  });
+  assert.equal("destRoot" in calls[0][1][0], false);
+  assert.equal("profileDir" in calls[0][1][0], false);
+
+  calls = [];
+  await dispatchMcpParityCommand({
+    command: "ledger_check",
+    handlers: { ledgerCheck: record("ledger_check") },
+  });
+  assert.deepEqual(calls[0][1][0], {});
+
+  calls = [];
+  await dispatchMcpParityCommand({
+    command: "brief",
+    args: { include: ["due"], days: 3, unread_only: false },
+    flags: {
+      date: "2026-12-31",
+      include: "timetable,due",
+      exclude: "hoppii,faculty_news",
+      "include-body": "false",
+      source: "site",
+      faculty: firstEnumValue("brief", "faculty"),
+      "news-max-items": "25",
+      "hoppii-limit": "50",
+      refresh: "true",
+    },
+    manifestPath: "/manifest.json",
+    profileDir: "/prof",
+    port: 23456,
+    headed: false,
+    overrides: {
+      cacheDir: "/cache",
+      courseMapPath: "/map.json",
+      timetablePath: "/tt.json",
+      facultyCode: "AK",
+      courseSitesPath: "/sites.json",
+      vpnMode: "disabled",
+    },
+    handlers: { getBrief: record("brief") },
+  });
+  assert.equal(calls[0][0], "brief");
+  const briefOpts = calls[0][1][0];
+  assert.equal(briefOpts.manifestPath, "/manifest.json");
+  assert.equal(briefOpts.profileDir, "/prof");
+  assert.equal(briefOpts.port, 23456);
+  assert.equal(briefOpts.headed, false);
+  assert.equal(briefOpts.cacheDir, "/cache");
+  assert.equal(briefOpts.courseMapPath, "/map.json");
+  assert.equal(briefOpts.timetablePath, "/tt.json");
+  assert.equal(briefOpts.facultyCode, "AK");
+  assert.equal(briefOpts.courseSitesPath, "/sites.json");
+  assert.equal(briefOpts.vpnMode, "disabled");
+  assert.equal(briefOpts.date, "2026-12-31");
+  assert.deepEqual(briefOpts.include, ["timetable", "due"]);
+  assert.deepEqual(briefOpts.exclude, ["hoppii", "faculty_news"]);
+  assert.equal(briefOpts.include_body, false);
+  assert.equal(briefOpts.source, "site");
+  assert.equal(briefOpts.faculty, firstEnumValue("brief", "faculty"));
+  assert.equal(briefOpts.news_max_items, 25);
+  assert.equal(briefOpts.hoppii_limit, 50);
+  assert.equal(briefOpts.refresh, true);
+
+  for (const [property, value] of [["include", "timetable,due"], ["exclude", "due,hoppii"]]) {
+    assert.deepEqual(extractToolArgsFromFlags("brief", { [property]: value }), {
+      [property]: value.split(","),
+    });
+  }
+  for (const bad of ["", " ", ",due", "due,", "due,,hoppii", "timetable, "]) {
+    for (const property of ["include", "exclude"]) {
+      assert.throws(
+        () => extractToolArgsFromFlags("brief", { [property]: bad }),
+        (err) => err.code === "INVALID_ARGUMENT",
+        `${property}=${JSON.stringify(bad)}`
+      );
+    }
+  }
+
+  assert.equal(computeMcpCliExitCode("brief", { ok: false, partial: false }), 1);
+  assert.equal(computeMcpCliExitCode("brief", { ok: false, partial: true }), 1);
+  assert.equal(computeMcpCliExitCode("brief", { ok: true, partial: true }), 2);
+  assert.equal(computeMcpCliExitCode("brief", { ok: true, partial: false }), 0);
+  assert.equal(computeMcpCliExitCode("brief", { ok: true }), 0);
+  assert.equal(computeMcpCliExitCode("ledger_check", { ok: false }), 1);
+  assert.equal(computeMcpCliExitCode("ledger_check", { ok: true }), 0);
+});
+
 test("MCP and CLI share unified argument validation and identical error payloads", async () => {
   const cases = [
     { tool: "resolve_items", args: { source: "webclass", course: "C1011", item_ids: "not-an-array" }, pattern: /item_ids/ },
@@ -1667,10 +1796,10 @@ test("CLI schema returns summary/details for all commands offline with strict ar
   assert.equal(res.status, 0, res.stderr || res.stdout);
   const summary = JSON.parse(res.stdout);
   assert.equal(summary.ok, true);
-  assert.equal(summary.count, 29);
-  assert.equal(summary.mcp_tool_count, 19);
+  assert.equal(summary.count, 31);
+  assert.equal(summary.mcp_tool_count, 21);
   assert.equal(summary.cli_only_count, 10);
-  assert.equal(summary.commands.length, 29);
+  assert.equal(summary.commands.length, 31);
   assert.equal(res.stdout.endsWith("\n"), true);
   assert.equal(res.stdout.trim().includes("\n"), false, "default schema output must be compact JSON");
   const commands = new Set(summary.commands.map((entry) => entry.command));
@@ -2375,7 +2504,7 @@ test("CLI rejects out-of-range concurrency, --input/--args-file conflicts, and u
   assert.equal(payload.error.code, "INVALID_ARGUMENT");
 });
 
-test("R2-M1: schema positional targets, whitespace boolean literals, and positional rejection on all 19 MCP commands", (t) => {
+test("R2-M1: schema positional targets, whitespace boolean literals, and positional rejection on all 21 MCP commands", (t) => {
   // schema accepts one positional target while -p/--pretty do not consume it
   let res = runCli(["schema", "-p", "search_materials"]);
   assert.equal(res.status, 0, res.stderr || res.stdout);
