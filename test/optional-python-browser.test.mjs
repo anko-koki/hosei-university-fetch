@@ -10,6 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { chromium } from "playwright";
 
 import { runDoctor } from "../src/cli/doctor.mjs";
+import { resolveOciPythonBin, resolveOciVaultSourceConfig } from "../src/core/runtime-config.mjs";
 import {
   DedicatedBrowser,
   loadPlaywrightChromium,
@@ -47,6 +48,10 @@ const PLAYWRIGHT_STUB_PACKAGE_JSON = JSON.stringify({
 });
 const PLAYWRIGHT_STUB_SOURCE =
   'export const chromium = { executablePath: () => process.env.UF_FAKE_CHROMIUM || "" };\n';
+const GENERAL_PYTHON_SKIP_MESSAGE =
+  "Python 3.8+ is not required for the configured auth backend (all standard CLI/MCP commands including fetch-items and get-course-updates work without Python; Python 3.8+ is only needed for the optional oci_vault auth backend).";
+const INSTALL_PYTHON_SKIP_LINE =
+  "[INFO] Python 3.8+ is optional and only required for the oci_vault auth backend; skipping Python probe (all standard CLI/MCP commands including fetch-items and get-course-updates work without Python).";
 
 function makeTempDir(prefix = "uf-w1b-") {
   return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
@@ -205,7 +210,7 @@ function readBrowserMarkers(profileDir) {
   );
 }
 
-test("install.sh: missing/failing/<3.8 Python is a warning and never [OK] Python", (t) => {
+test("install.sh: missing/failing/<3.8 Python is informational by default and warns only for oci_vault", (t) => {
   const tmp = makeTempDir();
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const projectRoot = createInstallProject(tmp, { withPlaywright: true });
@@ -237,21 +242,178 @@ test("install.sh: missing/failing/<3.8 Python is a warning and never [OK] Python
       UNIVERSITY_FETCH_PYTHON: pythonPath,
     });
     assert.equal(res.status, 0, `${label}: ${res.stderr}\n${res.stdout}`);
-    const warnLine = res.stdout.split(/\r?\n/).find((line) => /^\[WARN\] Python/.test(line));
-    assert.ok(warnLine, `${label}: expected [WARN] Python line:\n${res.stdout}`);
-    assert.match(warnLine, /3\.8\+/);
-    assert.match(warnLine, /read-only CLI/i);
-    assert.match(warnLine, /fetch-items/);
-    assert.match(warnLine, /get-course-updates/);
-    assert.match(warnLine, /oci_vault/);
-    assert.match(warnLine, /UNIVERSITY_FETCH_PYTHON/);
+    const infoLine = res.stdout.split(/\r?\n/).find((line) => /^\[INFO\] Python/.test(line));
+    assert.ok(infoLine, `${label}: expected [INFO] Python line:\n${res.stdout}`);
+    assert.equal(infoLine, INSTALL_PYTHON_SKIP_LINE, `${label}: unexpected Python skip line`);
+    assert.match(infoLine, /3\.8\+/);
+    assert.match(infoLine, /not required|work without Python/i);
+    assert.match(infoLine, /fetch-items/);
+    assert.match(infoLine, /get-course-updates/);
+    assert.match(infoLine, /oci_vault/);
+    assert.ok(
+      !res.stdout.split(/\r?\n/).some((line) => /^\[WARN\] Python/.test(line)),
+      `${label}: non-oci_vault backend must not warn about Python:\n${res.stdout}`
+    );
     assert.ok(!res.stdout.includes("[OK] Python"), `${label}: must not report [OK] Python`);
     assert.match(res.stdout, /\[OK\] Playwright Chromium ready/);
     if (canary) {
       assert.ok(!res.stdout.includes(canary), `${label}: stdout leaked canary`);
       assert.ok(!res.stderr.includes(canary), `${label}: stderr leaked canary`);
     }
+
+    // With auth.backend = oci_vault configured, the same failures become actionable warnings.
+    const ociTmp = path.join(tmp, `${label}-oci`);
+    fs.mkdirSync(ociTmp, { recursive: true });
+    const oci = createInstallEnv(ociTmp);
+    fs.mkdirSync(oci.env.UNIVERSITY_FETCH_CONFIG_DIR, { recursive: true });
+    fs.writeFileSync(
+      path.join(oci.env.UNIVERSITY_FETCH_CONFIG_DIR, "runtime.json"),
+      JSON.stringify({ version: 2, auth: { backend: "oci_vault" }, vpn: { mode: "disabled" } }),
+      { mode: 0o600 }
+    );
+    const ociRes = runInstall(projectRoot, ["--skip-install", "--bin-dir", oci.binDir], {
+      ...oci.env,
+      UNIVERSITY_FETCH_PYTHON: pythonPath,
+    });
+    assert.equal(ociRes.status, 0, `${label} oci_vault: ${ociRes.stderr}\n${ociRes.stdout}`);
+    const warnLine = ociRes.stdout.split(/\r?\n/).find((line) => /^\[WARN\] Python/.test(line));
+    assert.ok(warnLine, `${label} oci_vault: expected [WARN] Python line:\n${ociRes.stdout}`);
+    assert.match(warnLine, /3\.8\+/);
+    assert.match(warnLine, /oci_vault/);
+    assert.match(warnLine, /fetch-items/);
+    assert.match(warnLine, /get-course-updates/);
+    assert.match(warnLine, /UNIVERSITY_FETCH_PYTHON/);
+    assert.ok(!ociRes.stdout.includes("[OK] Python"), `${label} oci_vault: must not report [OK] Python`);
+    if (canary) {
+      assert.ok(!ociRes.stdout.includes(canary), `${label} oci_vault: stdout leaked canary`);
+      assert.ok(!ociRes.stderr.includes(canary), `${label} oci_vault: stderr leaked canary`);
+    }
   }
+});
+
+test("install.sh Python warning follows env > runtime.json credential backend precedence", (t) => {
+  const tmp = makeTempDir();
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const projectRoot = createInstallProject(tmp, { withPlaywright: true });
+  const missingPy = path.join(tmp, "missing-python3");
+
+  const runCase = (label, { backendEnv, runtimeConfig }) => {
+    const caseTmp = path.join(tmp, label);
+    fs.mkdirSync(caseTmp, { recursive: true });
+    const { env, binDir } = createInstallEnv(caseTmp, {
+      extraEnv: backendEnv !== undefined ? { UNIVERSITY_FETCH_CREDENTIAL_BACKEND: backendEnv } : {},
+    });
+    if (runtimeConfig) {
+      fs.mkdirSync(env.UNIVERSITY_FETCH_CONFIG_DIR, { recursive: true });
+      fs.writeFileSync(
+        path.join(env.UNIVERSITY_FETCH_CONFIG_DIR, "runtime.json"),
+        JSON.stringify(runtimeConfig),
+        { mode: 0o600 }
+      );
+    }
+    const res = runInstall(projectRoot, ["--skip-install", "--bin-dir", binDir], {
+      ...env,
+      UNIVERSITY_FETCH_PYTHON: missingPy,
+    });
+    assert.equal(res.status, 0, `${label}: ${res.stderr}\n${res.stdout}`);
+    const lines = res.stdout.split(/\r?\n/);
+    return {
+      res,
+      lines,
+      infoLine: lines.find((line) => /^\[INFO\] Python/.test(line)),
+      warnLine: lines.find((line) => /^\[WARN\] Python/.test(line)),
+    };
+  };
+
+  // Environment override selects oci_vault without runtime.json.
+  const envOnly = runCase("env-oci-no-runtime", { backendEnv: "oci_vault" });
+  assert.ok(envOnly.warnLine, `expected [WARN] Python line:\n${envOnly.res.stdout}`);
+  assert.match(envOnly.warnLine, /oci_vault/);
+  assert.equal(envOnly.infoLine, undefined);
+
+  // Environment override wins over runtime.json auth.backend = none.
+  const envOverNone = runCase("env-oci-runtime-none", {
+    backendEnv: "oci_vault",
+    runtimeConfig: { version: 2, auth: { backend: "none" }, vpn: { mode: "disabled" } },
+  });
+  assert.ok(envOverNone.warnLine, `expected [WARN] Python line:\n${envOverNone.res.stdout}`);
+  assert.match(envOverNone.warnLine, /oci_vault/);
+
+  // Environment override none wins over runtime.json auth.backend = oci_vault.
+  const noneOverRuntimeOci = runCase("env-none-runtime-oci", {
+    backendEnv: "none",
+    runtimeConfig: { version: 2, auth: { backend: "oci_vault" }, vpn: { mode: "disabled" } },
+  });
+  assert.ok(noneOverRuntimeOci.infoLine, `expected [INFO] Python line:\n${noneOverRuntimeOci.res.stdout}`);
+  assert.equal(noneOverRuntimeOci.infoLine, INSTALL_PYTHON_SKIP_LINE);
+  assert.match(noneOverRuntimeOci.infoLine, /oci_vault/);
+  assert.equal(noneOverRuntimeOci.warnLine, undefined);
+});
+
+test("general auth backends never spawn python3 in doctor or install.sh", async (t) => {
+  const tmp = makeTempDir();
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const env = makeBaseEnv(tmp);
+  const pythonCalls = [];
+  const report = await runDoctor({
+    env,
+    platform: "linux",
+    nodeVersion: "22.14.0",
+    runtimeConfig: {
+      base_dir: path.join(tmp, "materials"),
+      auth: { backend: "none" },
+      vpn: { mode: "disabled" },
+    },
+    chromiumPath: path.join(tmp, "missing-chromium"),
+    commandExists: () => true,
+    spawn: (cmd) => {
+      if (cmd === "qpdf") return { status: 0, stdout: "qpdf version 11.9.0\n", stderr: "" };
+      if (cmd === "python3") {
+        pythonCalls.push(cmd);
+        throw new Error("python3 probe must not be invoked for a general auth backend");
+      }
+      return { status: 1, stdout: "", stderr: "" };
+    },
+    probeMoodle: async () => true,
+    getAuthStatusFn: () => ({
+      webclass: { configured: false, username: null, backend: "none" },
+      moodle: { configured: false, username: null, backend: "none" },
+    }),
+  });
+  assert.deepEqual(pythonCalls, [], "runDoctor must not spawn python3 for general backends");
+  const pyCheck = report.checks.find((check) => check.id === "deps.python3");
+  assert.equal(pyCheck.status, "ok");
+  assert.equal(pyCheck.message, GENERAL_PYTHON_SKIP_MESSAGE);
+  assert.deepEqual(pyCheck.details, {
+    skipped: true,
+    optional_only_for: "oci_vault",
+    backend: "none",
+  });
+
+  const projectRoot = createInstallProject(tmp, { withPlaywright: true });
+  const installCase = path.join(tmp, "no-python-probe-install");
+  fs.mkdirSync(installCase, { recursive: true });
+  const { env: installEnv, binDir } = createInstallEnv(installCase);
+  const marker = path.join(installCase, "python-called.marker");
+  const dummyPython = writeFakeExec(
+    installCase,
+    "python3-dummy",
+    `#!/bin/sh\necho invoked >> "${marker}"\necho 'UF_PY_OK 3.12.3'\nexit 0\n`
+  );
+  const res = runInstall(projectRoot, ["--skip-install", "--bin-dir", binDir], {
+    ...installEnv,
+    UNIVERSITY_FETCH_PYTHON: dummyPython,
+  });
+  assert.equal(res.status, 0, `${res.stderr}\n${res.stdout}`);
+  assert.equal(
+    fs.existsSync(marker),
+    false,
+    `install.sh must not invoke python3 for general backends:\n${res.stdout}`
+  );
+  const infoLine = res.stdout.split(/\r?\n/).find((line) => /^\[INFO\] Python/.test(line));
+  assert.equal(infoLine, INSTALL_PYTHON_SKIP_LINE);
+  assert.ok(!res.stdout.includes("[OK] Python"));
+  assert.ok(!res.stdout.split(/\r?\n/).some((line) => /^\[WARN\] Python/.test(line)));
 });
 
 test("install.sh --skip-browser: succeeds without Playwright Chromium or node_modules/playwright", (t) => {
@@ -309,46 +471,57 @@ test("install.sh --help documents --skip-browser and passes bash -n", () => {
   assert.match(help.stdout, /Linux default/);
 });
 
-test("runDoctor: missing Python and missing Chromium are warnings with actionable guidance", async (t) => {
+test("runDoctor: missing Python is ok for standard backends, warns for oci_vault, and missing Chromium warns with guidance", async (t) => {
   const tmp = makeTempDir();
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const env = makeBaseEnv(tmp);
 
-  const report = await runDoctor({
-    env,
-    platform: "linux",
-    nodeVersion: "22.14.0",
-    runtimeConfig: {
-      base_dir: path.join(tmp, "materials"),
-      auth: { backend: "none" },
-      vpn: { mode: "disabled" },
-    },
-    chromiumPath: path.join(tmp, "missing-chromium"),
-    commandExists: () => true,
-    spawn: (cmd) => {
-      if (cmd === "qpdf") return { status: 0, stdout: "qpdf version 11.9.0\n", stderr: "" };
-      if (cmd === "python3") {
-        return { status: 0, stdout: "", stderr: "DOCTOR_PY_STDERR_CANARY" };
-      }
-      return { status: 1, stdout: "", stderr: "" };
-    },
-    probeMoodle: async () => true,
-    getAuthStatusFn: () => ({
-      webclass: { configured: false, username: null, backend: "none" },
-      moodle: { configured: false, username: null, backend: "none" },
-    }),
-  });
+  const doctorFor = (backend, pythonSpawn) =>
+    runDoctor({
+      env,
+      platform: "linux",
+      nodeVersion: "22.14.0",
+      runtimeConfig: {
+        base_dir: path.join(tmp, "materials"),
+        auth: { backend },
+        vpn: { mode: "disabled" },
+      },
+      chromiumPath: path.join(tmp, "missing-chromium"),
+      commandExists: () => true,
+      spawn: (cmd) => {
+        if (cmd === "qpdf") return { status: 0, stdout: "qpdf version 11.9.0\n", stderr: "" };
+        if (cmd === "python3") return pythonSpawn();
+        return { status: 1, stdout: "", stderr: "" };
+      },
+      probeMoodle: async () => true,
+      getAuthStatusFn: () => ({
+        webclass: { configured: false, username: null, backend },
+        moodle: { configured: false, username: null, backend },
+      }),
+    });
+
+  const report = await doctorFor("none", () => ({
+    status: 0,
+    stdout: "",
+    stderr: "DOCTOR_PY_STDERR_CANARY",
+  }));
 
   assert.equal(report.ok, true, JSON.stringify(report));
   assert.equal(report.status, "warn");
   const pyCheck = report.checks.find((c) => c.id === "deps.python3");
-  assert.equal(pyCheck.status, "warn");
+  assert.equal(pyCheck.status, "ok");
+  assert.equal(pyCheck.message, GENERAL_PYTHON_SKIP_MESSAGE);
   assert.match(pyCheck.message, /3\.8\+/);
-  assert.match(pyCheck.message, /read-only CLI/i);
+  assert.match(pyCheck.message, /not required|optional/i);
   assert.match(pyCheck.message, /fetch-items/);
   assert.match(pyCheck.message, /get-course-updates/);
   assert.match(pyCheck.message, /oci_vault/);
-  assert.ok(pyCheck.next_steps.some((step) => /Install Python 3\.8\+|config set python_bin/.test(step)));
+  assert.deepEqual(pyCheck.details, {
+    skipped: true,
+    optional_only_for: "oci_vault",
+    backend: "none",
+  });
+  assert.ok(!pyCheck.next_steps || pyCheck.next_steps.length === 0);
   assert.ok(!JSON.stringify(report).includes("DOCTOR_PY_STDERR_CANARY"));
 
   const chromiumCheck = report.checks.find((c) => c.id === "deps.chromium");
@@ -363,29 +536,39 @@ test("runDoctor: missing Python and missing Chromium are warnings with actionabl
   assert.match(chromiumSteps, /\.\/scripts\/install\.sh/);
   assert.match(chromiumSteps, /--skip-browser/);
 
-  const oldPythonReport = await runDoctor({
-    env,
-    platform: "linux",
-    nodeVersion: "22.14.0",
-    runtimeConfig: {
-      base_dir: path.join(tmp, "materials"),
-      auth: { backend: "none" },
-      vpn: { mode: "disabled" },
-    },
-    chromiumPath: path.join(tmp, "missing-chromium"),
-    commandExists: () => true,
-    spawn: (cmd) => {
-      if (cmd === "qpdf") return { status: 0, stdout: "qpdf version 11.9.0\n", stderr: "" };
-      if (cmd === "python3") return { status: 0, stdout: "UF_PY_OK 3.7.17\n", stderr: "" };
-      return { status: 1, stdout: "", stderr: "" };
-    },
-    probeMoodle: async () => true,
-    getAuthStatusFn: () => ({ webclass: {}, moodle: {} }),
-  });
-  const oldPyCheck = oldPythonReport.checks.find((c) => c.id === "deps.python3");
-  assert.equal(oldPyCheck.status, "warn");
-  assert.match(oldPyCheck.message, /3\.8\+/);
-  assert.match(oldPyCheck.message, /read-only CLI/i);
+  for (const [label, pythonSpawn] of [
+    ["missing", () => ({ status: 0, stdout: "", stderr: "DOCTOR_PY_STDERR_CANARY" })],
+    ["old", () => ({ status: 0, stdout: "UF_PY_OK 3.7.17\n", stderr: "" })],
+  ]) {
+    const standardReport = await doctorFor("none", pythonSpawn);
+    const standardPyCheck = standardReport.checks.find((c) => c.id === "deps.python3");
+    assert.equal(standardPyCheck.status, "ok", `${label}: ${JSON.stringify(standardPyCheck)}`);
+    assert.equal(standardPyCheck.message, GENERAL_PYTHON_SKIP_MESSAGE);
+    assert.deepEqual(standardPyCheck.details, {
+      skipped: true,
+      optional_only_for: "oci_vault",
+      backend: "none",
+    });
+    assert.match(standardPyCheck.message, /3\.8\+/);
+    assert.match(standardPyCheck.message, /fetch-items/);
+    assert.match(standardPyCheck.message, /get-course-updates/);
+    assert.match(standardPyCheck.message, /oci_vault/);
+    assert.ok(!JSON.stringify(standardReport).includes("DOCTOR_PY_STDERR_CANARY"));
+
+    const ociReport = await doctorFor("oci_vault", pythonSpawn);
+    const ociPyCheck = ociReport.checks.find((c) => c.id === "deps.python3");
+    assert.equal(ociPyCheck.status, "warn", `${label} oci_vault: ${JSON.stringify(ociPyCheck)}`);
+    assert.match(ociPyCheck.message, /oci_vault/);
+    assert.match(ociPyCheck.message, /required/i);
+    assert.match(ociPyCheck.message, /3\.8\+/);
+    assert.match(ociPyCheck.message, /fetch-items/);
+    assert.match(ociPyCheck.message, /get-course-updates/);
+    assert.ok(
+      ociPyCheck.next_steps.some((step) => /Install Python 3\.8\+|config set python_bin/.test(step)),
+      `${label} oci_vault: expected actionable next steps: ${JSON.stringify(ociPyCheck.next_steps)}`
+    );
+    assert.ok(!JSON.stringify(ociReport).includes("DOCTOR_PY_STDERR_CANARY"));
+  }
 });
 
 test("Playwright-absent subprocess: browser-free CLI commands never import Playwright; browser paths fail actionably", async (t) => {
@@ -1023,3 +1206,402 @@ test(
     assert.ok(!payload.message.includes("ERR_MODULE_NOT_FOUND"));
   }
 );
+
+test("resolveOciPythonBin follows OCI-specific precedence with home expansion and control validation", () => {
+  const home = "/synthetic-home";
+  assert.equal(
+    resolveOciPythonBin({
+      pythonBin: "/explicit/python",
+      env: {
+        HOME: home,
+        UNIVERSITY_FETCH_OCI_PYTHON: "~/oci-python",
+        UNIVERSITY_FETCH_PYTHON: "/generic/python",
+      },
+      runtimeConfig: {
+        auth: { oci_python: "~/auth-oci-python" },
+        python_bin: "/pybin/python",
+      },
+    }),
+    "/explicit/python"
+  );
+  assert.equal(
+    resolveOciPythonBin({
+      env: {
+        HOME: home,
+        UNIVERSITY_FETCH_OCI_PYTHON: "~/oci-python",
+        UNIVERSITY_FETCH_PYTHON: "/generic/python",
+      },
+      runtimeConfig: {
+        auth: { oci_python: "~/auth-oci-python" },
+        python_bin: "/pybin/python",
+      },
+    }),
+    "/synthetic-home/oci-python"
+  );
+  assert.equal(
+    resolveOciPythonBin({
+      env: { HOME: home, UNIVERSITY_FETCH_PYTHON: "/generic/python" },
+      runtimeConfig: {
+        auth: { oci_python: "~/auth-oci-python" },
+        python_bin: "/pybin/python",
+      },
+    }),
+    "/synthetic-home/auth-oci-python"
+  );
+  assert.equal(
+    resolveOciPythonBin({
+      env: {
+        HOME: home,
+        UNIVERSITY_FETCH_OCI_PYTHON: "   ",
+        UNIVERSITY_FETCH_PYTHON: "/generic/python",
+      },
+      runtimeConfig: {
+        auth: { oci_python: "/auth-oci-python" },
+        python_bin: "/pybin/python",
+      },
+    }),
+    "/auth-oci-python"
+  );
+  assert.equal(
+    resolveOciPythonBin({
+      env: { HOME: home, UNIVERSITY_FETCH_PYTHON: "~/generic-python" },
+      runtimeConfig: { python_bin: "/pybin/python" },
+    }),
+    "/synthetic-home/generic-python"
+  );
+  assert.equal(
+    resolveOciPythonBin({
+      env: { HOME: home },
+      runtimeConfig: { python_bin: "~/pybin-python" },
+    }),
+    "/synthetic-home/pybin-python"
+  );
+  assert.throws(
+    () =>
+      resolveOciPythonBin({
+        env: { HOME: home, UNIVERSITY_FETCH_OCI_PYTHON: "/bad\noci-python" },
+        runtimeConfig: {},
+      }),
+    { code: "RUNTIME_CONFIG_INVALID" }
+  );
+  const resolvedSource = resolveOciVaultSourceConfig("webclass", {
+    env: {
+      HOME: home,
+      UNIVERSITY_FETCH_OCI_PYTHON: "~/oci-python",
+      UNIVERSITY_FETCH_PYTHON: "/generic/python",
+    },
+    runtimeConfig: {
+      auth: { oci_python: "~/auth-oci-python" },
+      python_bin: "/pybin/python",
+    },
+  });
+  assert.equal(resolvedSource.pythonBin, "/synthetic-home/oci-python");
+});
+
+test("oci_vault doctor and install.sh diagnose OCI-specific Python precedence", async (t) => {
+  const tmp = makeTempDir();
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const projectRoot = createInstallProject(tmp, { withPlaywright: true });
+  const genericPy = writeFakeExec(
+    path.join(tmp, "generic-py-dir"),
+    "generic-py",
+    "#!/bin/sh\necho 'UF_PY_OK 3.9.1'\nexit 0\n"
+  );
+  const authOciPy = writeFakeExec(
+    path.join(tmp, "auth-oci-py-dir"),
+    "auth-oci-py",
+    "#!/bin/sh\necho 'UF_PY_OK 3.11.4'\nexit 0\n"
+  );
+  const envOciPy = writeFakeExec(
+    path.join(tmp, "env-oci-py-dir"),
+    "env-oci-py",
+    "#!/bin/sh\necho 'UF_PY_OK 3.12.3'\nexit 0\n"
+  );
+  const brokenOciPy = writeFakeExec(
+    path.join(tmp, "broken-oci-py-dir"),
+    "broken-oci-py",
+    "#!/bin/sh\necho BROKEN_PY_STDERR >&2\nexit 1\n"
+  );
+  const missingOciPy = path.join(tmp, "missing-oci-python");
+  const versionByPath = new Map([
+    [genericPy, "3.9.1"],
+    [authOciPy, "3.11.4"],
+    [envOciPy, "3.12.3"],
+  ]);
+
+  const cases = [
+    {
+      label: "env-oci-valid-over-generic",
+      env: { UNIVERSITY_FETCH_OCI_PYTHON: envOciPy, UNIVERSITY_FETCH_PYTHON: genericPy },
+      runtime: { python_bin: genericPy },
+      expected: "ok",
+      expectedBinary: envOciPy,
+      expectedVersion: "3.12.3",
+    },
+    {
+      label: "env-oci-missing-over-generic",
+      env: { UNIVERSITY_FETCH_OCI_PYTHON: missingOciPy, UNIVERSITY_FETCH_PYTHON: genericPy },
+      runtime: { python_bin: genericPy },
+      expected: "warn",
+      expectedBinary: missingOciPy,
+    },
+    {
+      label: "env-oci-broken-over-generic",
+      env: { UNIVERSITY_FETCH_OCI_PYTHON: brokenOciPy, UNIVERSITY_FETCH_PYTHON: genericPy },
+      runtime: { python_bin: genericPy },
+      expected: "warn",
+      expectedBinary: brokenOciPy,
+    },
+    {
+      label: "auth-oci-valid-over-generic",
+      env: { UNIVERSITY_FETCH_PYTHON: genericPy },
+      runtime: { python_bin: genericPy, authOci: authOciPy },
+      expected: "ok",
+      expectedBinary: authOciPy,
+      expectedVersion: "3.11.4",
+    },
+    {
+      label: "auth-oci-missing-over-generic",
+      env: { UNIVERSITY_FETCH_PYTHON: genericPy },
+      runtime: { python_bin: genericPy, authOci: missingOciPy },
+      expected: "warn",
+      expectedBinary: missingOciPy,
+    },
+    {
+      label: "env-oci-valid-over-auth-oci",
+      env: { UNIVERSITY_FETCH_OCI_PYTHON: envOciPy, UNIVERSITY_FETCH_PYTHON: genericPy },
+      runtime: { python_bin: genericPy, authOci: authOciPy },
+      expected: "ok",
+      expectedBinary: envOciPy,
+      expectedVersion: "3.12.3",
+    },
+    {
+      label: "env-oci-missing-over-auth-oci",
+      env: { UNIVERSITY_FETCH_OCI_PYTHON: missingOciPy, UNIVERSITY_FETCH_PYTHON: genericPy },
+      runtime: { python_bin: genericPy, authOci: authOciPy },
+      expected: "warn",
+      expectedBinary: missingOciPy,
+    },
+  ];
+
+  for (const testCase of cases) {
+    const runtimeFor = (caseTmp) => ({
+      version: 2,
+      base_dir: path.join(caseTmp, "materials"),
+      auth: {
+        backend: "oci_vault",
+        ...(testCase.runtime.authOci ? { oci_python: testCase.runtime.authOci } : {}),
+      },
+      ...(testCase.runtime.python_bin ? { python_bin: testCase.runtime.python_bin } : {}),
+      vpn: { mode: "disabled" },
+    });
+
+    // Doctor diagnosis
+    const doctorTmp = path.join(tmp, `doctor-${testCase.label}`);
+    fs.mkdirSync(path.join(doctorTmp, "materials"), { recursive: true });
+    const doctorEnv = { ...makeBaseEnv(doctorTmp), ...testCase.env };
+    const pythonCalls = [];
+    const report = await runDoctor({
+      env: doctorEnv,
+      platform: "linux",
+      nodeVersion: "22.14.0",
+      runtimeConfig: runtimeFor(doctorTmp),
+      chromiumPath: path.join(doctorTmp, "missing-chromium"),
+      commandExists: () => true,
+      spawn: (cmd) => {
+        if (cmd === "qpdf") return { status: 0, stdout: "qpdf version 11.9.0\n", stderr: "" };
+        pythonCalls.push(cmd);
+        if (versionByPath.has(cmd)) {
+          return { status: 0, stdout: `UF_PY_OK ${versionByPath.get(cmd)}\n`, stderr: "" };
+        }
+        if (cmd === missingOciPy) {
+          return {
+            status: null,
+            stdout: "",
+            stderr: "",
+            error: Object.assign(new Error(`spawn ${cmd} ENOENT`), { code: "ENOENT" }),
+          };
+        }
+        return { status: 1, stdout: "", stderr: "BROKEN_PY_STDERR" };
+      },
+      probeMoodle: async () => true,
+      getAuthStatusFn: () => ({
+        webclass: { configured: false, username: null, backend: "oci_vault" },
+        moodle: { configured: false, username: null, backend: "oci_vault" },
+      }),
+    });
+    assert.deepEqual(
+      pythonCalls,
+      [testCase.expectedBinary],
+      `${testCase.label}: doctor probed the wrong interpreter`
+    );
+    const pyCheck = report.checks.find((c) => c.id === "deps.python3");
+    if (testCase.expected === "ok") {
+      assert.equal(pyCheck.status, "ok", `${testCase.label}: ${JSON.stringify(pyCheck)}`);
+      assert.equal(pyCheck.details?.binary, testCase.expectedBinary, testCase.label);
+      assert.equal(pyCheck.details?.version, testCase.expectedVersion, testCase.label);
+      assert.match(pyCheck.message, new RegExp(`Python ${testCase.expectedVersion}`), testCase.label);
+    } else {
+      assert.equal(pyCheck.status, "warn", `${testCase.label}: ${JSON.stringify(pyCheck)}`);
+      assert.equal(pyCheck.details?.binary, testCase.expectedBinary, testCase.label);
+      assert.match(pyCheck.message, /oci_vault/, testCase.label);
+      assert.match(pyCheck.message, /3\.8\+/, testCase.label);
+      const steps = (pyCheck.next_steps || []).join("\n");
+      assert.match(steps, /UNIVERSITY_FETCH_OCI_PYTHON/, testCase.label);
+      assert.match(steps, /auth\.oci_python/, testCase.label);
+      assert.match(steps, /UNIVERSITY_FETCH_PYTHON/, testCase.label);
+      assert.match(steps, /python_bin/, testCase.label);
+      assert.ok(!JSON.stringify(report).includes("BROKEN_PY_STDERR"), testCase.label);
+    }
+
+    // install.sh diagnosis
+    const installTmp = path.join(tmp, `install-${testCase.label}`);
+    fs.mkdirSync(path.join(installTmp, "materials"), { recursive: true });
+    const { env: baseInstallEnv, binDir } = createInstallEnv(installTmp, {
+      extraEnv: testCase.env,
+    });
+    fs.mkdirSync(baseInstallEnv.UNIVERSITY_FETCH_CONFIG_DIR, { recursive: true });
+    fs.writeFileSync(
+      path.join(baseInstallEnv.UNIVERSITY_FETCH_CONFIG_DIR, "runtime.json"),
+      JSON.stringify(runtimeFor(installTmp)),
+      { mode: 0o600 }
+    );
+    const res = runInstall(
+      projectRoot,
+      ["--skip-install", "--skip-browser", "--bin-dir", binDir],
+      baseInstallEnv
+    );
+    assert.equal(res.status, 0, `${testCase.label}: ${res.stderr}\n${res.stdout}`);
+    const pythonLines = res.stdout
+      .split(/\r?\n/)
+      .filter((line) => /^\[(?:OK|WARN)\] Python/.test(line));
+    assert.equal(pythonLines.length, 1, `${testCase.label}: ${res.stdout}`);
+    if (testCase.expected === "ok") {
+      assert.match(
+        pythonLines[0],
+        new RegExp(`^\\[OK\\] Python ${testCase.expectedVersion.replace(/\./g, "\\.")}`),
+        testCase.label
+      );
+      assert.ok(
+        pythonLines[0].includes(testCase.expectedBinary),
+        `${testCase.label}: expected ${testCase.expectedBinary} in ${pythonLines[0]}`
+      );
+    } else {
+      assert.match(pythonLines[0], /^\[WARN\] Python 3\.8\+/, testCase.label);
+      assert.match(pythonLines[0], /UNIVERSITY_FETCH_OCI_PYTHON/, testCase.label);
+      assert.match(pythonLines[0], /UNIVERSITY_FETCH_PYTHON/, testCase.label);
+      assert.ok(!res.stdout.includes("[OK] Python"), testCase.label);
+      assert.ok(!res.stdout.includes("BROKEN_PY_STDERR"), testCase.label);
+      assert.ok(!res.stderr.includes("BROKEN_PY_STDERR"), testCase.label);
+    }
+  }
+});
+
+test("install.sh oci_vault Python probe uses minimal env and drops PYTHON* variables", (t) => {
+  const tmp = makeTempDir();
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const projectRoot = createInstallProject(tmp, { withPlaywright: true });
+  const fakePy = writeFakeExec(
+    path.join(tmp, "minimal-env-py-dir"),
+    "minimal-env-py",
+    [
+      "#!/bin/sh",
+      'if [ -z "${PATH:-}" ] || [ -z "${HOME:-}" ]; then',
+      "  exit 2",
+      "fi",
+      'if [ -n "${PYTHONHOME:-}" ] || [ -n "${PYTHONPATH:-}" ] || [ -n "${PYTHONSTARTUP:-}" ] || [ -n "${PYTHONUSERBASE:-}" ]; then',
+      "  exit 1",
+      "fi",
+      "echo 'UF_PY_OK 3.12.0'",
+      "exit 0",
+      "",
+    ].join("\n")
+  );
+  const installTmp = path.join(tmp, "install-minimal-env");
+  const { env: baseEnv, binDir } = createInstallEnv(installTmp);
+  fs.mkdirSync(baseEnv.UNIVERSITY_FETCH_CONFIG_DIR, { recursive: true });
+  fs.writeFileSync(
+    path.join(baseEnv.UNIVERSITY_FETCH_CONFIG_DIR, "runtime.json"),
+    JSON.stringify({ version: 2, auth: { backend: "oci_vault" }, vpn: { mode: "disabled" } }),
+    { mode: 0o600 }
+  );
+  const res = runInstall(
+    projectRoot,
+    ["--skip-install", "--skip-browser", "--bin-dir", binDir],
+    {
+      ...baseEnv,
+      UNIVERSITY_FETCH_OCI_PYTHON: fakePy,
+      PYTHONHOME: path.join(tmp, "poison-home"),
+      PYTHONPATH: path.join(tmp, "poison-path"),
+      PYTHONSTARTUP: path.join(tmp, "poison-startup.py"),
+      PYTHONUSERBASE: path.join(tmp, "poison-userbase"),
+    }
+  );
+  assert.equal(res.status, 0, `${res.stderr}\n${res.stdout}`);
+  const pythonLines = res.stdout
+    .split(/\r?\n/)
+    .filter((line) => /^\[(?:OK|WARN)\] Python/.test(line));
+  assert.equal(pythonLines.length, 1, res.stdout);
+  assert.match(pythonLines[0], /^\[OK\] Python 3\.12\.0/, pythonLines[0]);
+  assert.ok(pythonLines[0].includes(fakePy), pythonLines[0]);
+  assert.ok(!res.stdout.split(/\r?\n/).some((line) => /^\[WARN\] Python/.test(line)), res.stdout);
+});
+
+test("install.sh oci_vault Python probe succeeds without node_modules or cheerio", (t) => {
+  const tmp = makeTempDir();
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const cleanRoot = path.join(tmp, "clean-copy");
+  fs.mkdirSync(cleanRoot, { recursive: true });
+  const cleanProjectRoot = createInstallProject(cleanRoot, { withPlaywright: true });
+  fs.rmSync(path.join(cleanProjectRoot, "node_modules"), { recursive: true, force: true });
+  assert.equal(fs.existsSync(path.join(cleanProjectRoot, "node_modules")), false);
+
+  const fakePy = writeFakeExec(
+    path.join(tmp, "minimal-env-py-dir-no-deps"),
+    "minimal-env-py",
+    [
+      "#!/bin/sh",
+      'if [ -z "${PATH:-}" ] || [ -z "${HOME:-}" ]; then',
+      "  exit 2",
+      "fi",
+      'if [ -n "${PYTHONHOME:-}" ] || [ -n "${PYTHONPATH:-}" ] || [ -n "${PYTHONSTARTUP:-}" ] || [ -n "${PYTHONUSERBASE:-}" ]; then',
+      "  exit 1",
+      "fi",
+      "echo 'UF_PY_OK 3.12.0'",
+      "exit 0",
+      "",
+    ].join("\n")
+  );
+  const installTmp = path.join(tmp, "install-without-node-modules");
+  const { env: baseEnv, binDir } = createInstallEnv(installTmp);
+  fs.mkdirSync(baseEnv.UNIVERSITY_FETCH_CONFIG_DIR, { recursive: true });
+  fs.writeFileSync(
+    path.join(baseEnv.UNIVERSITY_FETCH_CONFIG_DIR, "runtime.json"),
+    JSON.stringify({ version: 2, auth: { backend: "oci_vault" }, vpn: { mode: "disabled" } }),
+    { mode: 0o600 }
+  );
+  const res = runInstall(
+    cleanProjectRoot,
+    ["--skip-install", "--skip-browser", "--bin-dir", binDir],
+    {
+      ...baseEnv,
+      UNIVERSITY_FETCH_OCI_PYTHON: fakePy,
+      PYTHONHOME: path.join(tmp, "poison-home"),
+      PYTHONPATH: path.join(tmp, "poison-path"),
+      PYTHONSTARTUP: path.join(tmp, "poison-startup.py"),
+      PYTHONUSERBASE: path.join(tmp, "poison-userbase"),
+    }
+  );
+  assert.ok(
+    res.stdout.split(/\r?\n/).some((line) => /^\[OK\] Python 3\.12\.0/.test(line)),
+    `expected Python probe success without node_modules:\n${res.stderr}\n${res.stdout}`
+  );
+  assert.ok(
+    !res.stdout.split(/\r?\n/).some((line) => /^\[WARN\] Python/.test(line)),
+    `Python probe must not warn without node_modules:\n${res.stdout}`
+  );
+  assert.ok(
+    !res.stdout.includes("ERR_MODULE_NOT_FOUND") && !res.stderr.includes("ERR_MODULE_NOT_FOUND"),
+    `Python probe must not depend on cheerio/node_modules:\n${res.stderr}\n${res.stdout}`
+  );
+});

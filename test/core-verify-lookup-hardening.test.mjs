@@ -21,6 +21,7 @@ import {
   resolveCourseFolder,
 } from "../src/index.mjs";
 import { fetchItems } from "../src/layers/fetch.mjs";
+import { commitLedgerTransaction } from "../src/core/ledger-commit.mjs";
 import { createMcpHandler, MCP_TOOLS } from "../src/mcp/server.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -290,23 +291,36 @@ test("H6: legacy unavailable entry with artifacts:null commits safely; truly cor
     const loadedBad = loadLedger(badManifest);
     assert.equal(loadedBad.warning?.code, "LEDGER_READ_ERROR", `loadLedger must warn for ${label}`);
 
-    // Direct commit-ledger.py invocation (bypassing loadLedger warning) must reject BEFORE creating .pending
+    // Direct commitLedgerTransaction invocation (bypassing loadLedger warning) must reject BEFORE creating .pending
     const staged = path.join(dir, `staged-${label}.txt`);
     fs.writeFileSync(staged, "payload");
-    const fakeLedger = { path: badManifest, entries: {}, pending: new Map(), previous: new Map() };
-    recordFetchedItem(fakeLedger, {
-      item_id: "md:501:h6next000001",
-      source: "moodle",
-      course_code: "501",
-      title: "次教材",
-      resolved_type: "single_file",
-      artifacts: [{ name: "a.txt", url: "https://cms.cis.k.hosei.ac.jp/a.txt", sha256: sha256(Buffer.from("payload")), size: 7, mime: "text/plain" }],
-    });
+    const payloadDigest = sha256(Buffer.from("payload"));
     assert.throws(
-      () => saveLedger(fakeLedger, { inputs: { "md:501:h6next000001": [staged] }, dest: path.join(baseDir, "模擬実習3"), root: baseDir }),
-      (err) => err.code === "LEDGER_COMMIT_ERROR" && /Invalid manifest entry/i.test(err.details?.stderr || err.message)
+      () =>
+        commitLedgerTransaction(badManifest, {
+          root: baseDir,
+          dest: path.join(baseDir, "模擬実習3"),
+          inputs: { "md:501:h6next000001": [staged] },
+          previous: { "md:501:h6next000001": null },
+          updated_at: new Date().toISOString(),
+          entries: {
+            "md:501:h6next000001": {
+              item_id: "md:501:h6next000001",
+              source: "moodle",
+              course_code: "501",
+              title: "次教材",
+              resolved_type: "single_file",
+              artifacts: [{ name: "a.txt", url: "https://cms.cis.k.hosei.ac.jp/a.txt", path: "", sha256: payloadDigest, size: 7, mime: "text/plain" }],
+            },
+          },
+        }),
+      (err) =>
+        err.code === "LEDGER_COMMIT_ERROR" &&
+        err.details?.pending_exists === false &&
+        /Invalid manifest entry/i.test(err.details?.stderr || err.message)
     );
     assert.equal(fs.existsSync(badManifest + ".pending"), false, `.pending must not be created for ${label}`);
+    assert.equal(fs.existsSync(`${badManifest}.lock`), false, `.lock must be cleaned up for ${label}`);
   }
 });
 

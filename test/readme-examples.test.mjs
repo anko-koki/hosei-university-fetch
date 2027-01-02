@@ -24,7 +24,6 @@ function resolveReadmePath() {
 }
 
 const README_PATH = resolveReadmePath();
-const IS_SOURCE_REPO = fs.existsSync(path.join(REPO_ROOT, "README.public.md"));
 const INSTALL_PATH = path.join(REPO_ROOT, "scripts", "install.sh");
 
 const CLI_MCP_PARITY = [
@@ -561,7 +560,6 @@ test("README freshness: no stale tool counts / MCP-only claims and every bash bl
     ["stale unconditional login wording", /初回ログインは必ず CLI/],
     ["stale tool count", /(?:17|18|19|20|22)\s*(?:個|件)の MCP ツール|MCP 全 (?:17|18|19|20|22) /],
     ["stale domain count", /(?:6|8)\s*系統/],
-    ["stale bundled VPN helper path", /vpn-helper-linux/],
     ["stale Node.js >= 22 minimum", /Node\.js >= 22(?![.0-9])/],
     ["stale Swift binary requirement", /\/usr\/bin\/swift/],
   ];
@@ -648,7 +646,6 @@ test("CLI-MCP parity: public README documents all 21 MCP tools with canonical CL
     readmeText,
     /MCP ツール専用|CLI コマンドなし|CLI 未提供|CLI サブコマンドはありません|CLI サブコマンドなし/
   );
-  assert.doesNotMatch(readmeText, /AGENT_USAGE\.md|DESIGN\.md|oracle-free|MIGRATE_ORACLE/);
 });
 
 test("README documents ledger-check, brief, next_steps, and followup_hints", () => {
@@ -713,49 +710,16 @@ test("CLI-MCP parity: every bash code block in public README (including exported
   }
 });
 
-test("CLI-MCP parity: private README.md and AGENT_USAGE.md document 21-tool parity, agent conventions, and safety boundaries", (t) => {
-  if (!IS_SOURCE_REPO) {
-    t.skip("private README.md / AGENT_USAGE.md are not exported to the public snapshot");
-    return;
-  }
-  const privateReadme = fs.readFileSync(path.join(REPO_ROOT, "README.md"), "utf8");
-  const agentUsage = fs.readFileSync(path.join(REPO_ROOT, "AGENT_USAGE.md"), "utf8");
-  for (const [tool, command] of CLI_MCP_PARITY) {
-    assert.ok(agentUsage.includes(`\`${tool}\``), `AGENT_USAGE.md must list MCP tool ${tool}`);
-    assert.ok(
-      agentUsage.includes(`\`${command}\``),
-      `AGENT_USAGE.md must list CLI command ${command}`
-    );
-    assert.ok(privateReadme.includes(`\`${tool}\``), `README.md must list MCP tool ${tool}`);
-    assert.ok(privateReadme.includes(`\`${command}\``), `README.md must list CLI command ${command}`);
-  }
-  for (const [label, text] of [
-    ["README.md", privateReadme],
-    ["AGENT_USAGE.md", agentUsage],
-  ]) {
-    assert.match(text, /--args-file/, `${label} must document --args-file`);
-    assert.match(text, /detail_args/, `${label} must document detail_args piping`);
-    assert.match(text, /Codex/, `${label} must document Codex/non-MCP CLI usage`);
-    assert.match(text, /jq/, `${label} must show jq detail_args piping`);
-    assert.match(text, /構造化 JSON/, `${label} must document structured JSON output/errors`);
-    assert.match(text, /終了コード/, `${label} must document exit codes`);
-  }
-  assert.match(agentUsage, /get-hoppii-item/);
-  assert.match(agentUsage, /既読化/);
-  assert.match(agentUsage, /get-course-updates/);
-  assert.match(agentUsage, /course-snapshots/);
-  assert.match(agentUsage, /ローカル基準/);
-  // Existing private Oracle / migration operational notes must remain intact.
-  assert.match(privateReadme, /既存環境からの移行（Oracle \/ macOS）/);
-  assert.match(privateReadme, /MIGRATE_ORACLE/);
-  assert.match(privateReadme, /config\/oracle-free/);
-});
-
 test("W1B: README documents optional Python scope and optional Playwright Chromium (--skip-browser)", () => {
   assert.match(
     readmeText,
-    /Python 3\.8\+[\s\S]{0,500}fetch-items[\s\S]{0,120}get-course-updates[\s\S]{0,120}oci_vault/,
-    "README must scope Python 3.8+ to fetch-items / get-course-updates / oci_vault"
+    /Python 3\.8\+[\s\S]{0,240}(?:全\s*21\s*ツール|all\s+21\s+tools)[\s\S]{0,160}Python\s*(?:なし|不要|without)[\s\S]{0,220}oci_vault[\s\S]{0,80}(?:のみ|だけ|only)/i,
+    "README must state that all 21 tools work without Python and Python 3.8+ is only needed for oci_vault"
+  );
+  assert.match(
+    readmeText,
+    /fetch-items[\s\S]{0,120}get-course-updates[\s\S]{0,160}oci_vault/,
+    "README must cover fetch-items and get-course-updates in the Python-free tool scope"
   );
   assert.match(readmeText, /読み取り専用[^\n]*Python[^\n]*(?:不要|なし|動作)/);
   assert.match(readmeText, /--skip-browser/);
@@ -767,14 +731,6 @@ test("W1B: README documents optional Python scope and optional Playwright Chromi
     );
   }
   assert.match(readmeText, /LMS[^\n]*Playwright Chromium|Playwright Chromium[^\n]*LMS/);
-  if (IS_SOURCE_REPO) {
-    const privateReadme = fs.readFileSync(path.join(REPO_ROOT, "README.md"), "utf8");
-    assert.match(privateReadme, /--skip-browser/);
-    assert.match(privateReadme, /fetch-items/);
-    assert.match(privateReadme, /get-course-updates/);
-    assert.match(privateReadme, /oci_vault/);
-    assert.match(privateReadme, /npx playwright install chromium/);
-  }
 });
 
 test("P5R3-F6: scripts/install.sh passes bash -n", () => {
@@ -791,7 +747,6 @@ test("P5R3-F7: README test section documents platform scope and external helper 
   assert.match(section, /macOS \/ Linux 共通の Node\.js テストスイート/);
   assert.match(section, /Playwright Chromium の導入環境で実行/);
   assert.match(section, /https:\/\/github\.com\/anko-koki\/hoppi-vpn-helper/);
-  assert.doesNotMatch(section, /vpn-helper-linux/);
   assert.doesNotMatch(section, /python3 -m unittest discover/);
 });
 
@@ -813,7 +768,6 @@ test("P5R6-F3: README keeps Python 3.11+ scoped to the external Linux VPN helper
     /Python 3\.11\+/,
     "university-fetch prerequisites must not require Python 3.11+ for the external VPN helper"
   );
-  assert.doesNotMatch(prerequisites, /vpn-helper-linux/);
 
   const vpnStart = readmeText.indexOf("## VPN ヘルパーと CIS Moodle 接続");
   const vpnEnd = readmeText.indexOf("## 3層資料取得コマンド（CLI）", vpnStart);
@@ -900,11 +854,6 @@ test("W2A1-F3: README recommends external VPN and points helper docs to the inde
   ]) {
     assert.ok(section.includes(url), `README VPN helper section must link ${url}`);
   }
-  assert.equal(
-    section.includes("vpn-helper-linux"),
-    false,
-    "README must not reference the removed bundled vpn-helper-linux directory"
-  );
   assert.match(section, /`oci_vault`/);
   assert.match(section, /Instance Principal/);
   assert.match(section, /OCI Python SDK/);

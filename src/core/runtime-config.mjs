@@ -20,6 +20,29 @@ export function expandHomePath(p, env = process.env) {
   return p;
 }
 
+export const MINIMAL_SUBPROCESS_ENV_KEYS = Object.freeze([
+  "PATH",
+  "HOME",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "SYSTEMROOT",
+]);
+
+export function buildMinimalSubprocessEnv(env = process.env) {
+  const sourceEnv = env && typeof env === "object" ? env : {};
+  const filtered = {};
+  for (const key of MINIMAL_SUBPROCESS_ENV_KEYS) {
+    if (typeof sourceEnv[key] === "string") {
+      filtered[key] = sourceEnv[key];
+    }
+  }
+  return filtered;
+}
+
 export function resolveConfigDir(env = process.env) {
   const explicit = env.UNIVERSITY_FETCH_CONFIG_DIR;
   if (explicit && String(explicit).trim()) {
@@ -618,6 +641,25 @@ export function resolvePythonBin({ pythonBin, env = process.env,
   return expandHomePath(value, env);
 }
 
+export function resolveOciPythonBin({ pythonBin: explicitPythonBin, env = process.env,
+  runtimeConfig: cfg = loadRuntimeConfig({ env }).data } = {}) {
+  cfg = normalizeRuntime(cfg);
+  if (explicitPythonBin != null && (typeof explicitPythonBin !== "string" || explicitPythonBin.includes("\0"))) {
+    throw new UniversityFetchError("INVALID_ARGUMENT", "Python binary path must be a string without NUL bytes.");
+  }
+  const values = [
+    explicitPythonBin,
+    env.UNIVERSITY_FETCH_OCI_PYTHON,
+    cfg.auth?.oci_python,
+  ];
+  rejectControlChars(values);
+  const selected = first(...values);
+  const pythonBin = selected !== undefined
+    ? selected
+    : resolvePythonBin({ pythonBin: explicitPythonBin, env, runtimeConfig: cfg });
+  return expandHomePath(pythonBin, env);
+}
+
 export function resolveCredentialBackend({ backend, platform = process.platform, env = process.env,
   runtimeConfig: cfg = loadRuntimeConfig({ env }).data } = {}) {
   cfg = normalizeRuntime(cfg);
@@ -816,15 +858,11 @@ export function resolveOciVaultSourceConfig(source, { env = process.env, pythonB
     rejectControlChars(values);
     return first(...values) ?? null;
   }
-  const pythonBin = expandHomePath(
-    first(
-      explicitPythonBin,
-      env.UNIVERSITY_FETCH_OCI_PYTHON,
-      cfg.auth?.oci_python,
-      resolvePythonBin({ pythonBin: explicitPythonBin, env, runtimeConfig: cfg })
-    ),
-    env
-  );
+  const pythonBin = resolveOciPythonBin({
+    pythonBin: explicitPythonBin,
+    env,
+    runtimeConfig: cfg,
+  });
   const vaultIdValues = [
     env.UNIVERSITY_FETCH_OCI_VAULT_ID,
     env.OCI_VAULT_ID,

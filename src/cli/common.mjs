@@ -47,17 +47,7 @@ export {
 export const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 export const DEFAULT_BASE_DIR_SUGGESTION = "~/Documents/university-materials";
 
-const MINIMAL_SUBPROCESS_ENV_KEYS = Object.freeze([
-  "PATH",
-  "HOME",
-  "LANG",
-  "LC_ALL",
-  "LC_CTYPE",
-  "TMPDIR",
-  "TEMP",
-  "TMP",
-  "SYSTEMROOT",
-]);
+export { buildMinimalSubprocessEnv } from "../core/runtime-config.mjs";
 
 export function hasControlChars(value) {
   return typeof value === "string" && CONTROL_CHAR_RE.test(value);
@@ -75,17 +65,6 @@ export function assertSafeString(value, label, { allowEmpty = false } = {}) {
     throw new UniversityFetchError("INVALID_ARGUMENT", `${label} must be a non-empty string.`);
   }
   return trimmed;
-}
-
-export function buildMinimalSubprocessEnv(env = process.env) {
-  const sourceEnv = env && typeof env === "object" ? env : {};
-  const filtered = {};
-  for (const key of MINIMAL_SUBPROCESS_ENV_KEYS) {
-    if (typeof sourceEnv[key] === "string") {
-      filtered[key] = sourceEnv[key];
-    }
-  }
-  return filtered;
 }
 
 const LOCK_OWNER_FILE = "owner.json";

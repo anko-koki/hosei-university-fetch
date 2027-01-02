@@ -22,7 +22,7 @@ import {
   resolveBrowserConfig,
   resolveCredentialBackend,
   resolveDefaultFacultyCode,
-  resolvePythonBin,
+  resolveOciPythonBin,
   resolveVpnMode,
   resolveVpnSocketPath,
 } from "../core/runtime-config.mjs";
@@ -385,9 +385,40 @@ export async function runDoctor({
     }
   }
 
-  // python3
-  const pythonBin = resolvePythonBin({ env, runtimeConfig });
-  if (skipSubprocesses) {
+  // python3 (probed only when the effective auth backend is oci_vault)
+  const pythonOciVaultSteps = [
+    `Install Python 3.8+: ${pythonInstallHint(platform)}`,
+    "Or configure a Python 3.8+ binary with `university-fetch config set python_bin <path>` (or UNIVERSITY_FETCH_PYTHON).",
+    "For oci_vault, configure an OCI-specific Python with `university-fetch config set auth.oci_python <path>` (or UNIVERSITY_FETCH_OCI_PYTHON); it takes precedence over python_bin.",
+  ];
+  let effectiveAuthBackend = null;
+  try {
+    effectiveAuthBackend = resolveCredentialBackend({
+      backend: explicitBackend,
+      platform,
+      env,
+      runtimeConfig,
+    });
+  } catch {
+    const rawBackend =
+      explicitBackend ??
+      env.UNIVERSITY_FETCH_CREDENTIAL_BACKEND ??
+      runtimeConfig?.auth?.backend ??
+      rawRuntimeData?.auth?.backend ??
+      rawRuntimeData?.credential_backend;
+    effectiveAuthBackend =
+      typeof rawBackend === "string" ? rawBackend.trim().toLowerCase() : null;
+  }
+  if (effectiveAuthBackend !== "oci_vault") {
+    checks.push(makeCheck({
+      id: "deps.python3",
+      category: "dependencies",
+      status: "ok",
+      message:
+        "Python 3.8+ is not required for the configured auth backend (all standard CLI/MCP commands including fetch-items and get-course-updates work without Python; Python 3.8+ is only needed for the optional oci_vault auth backend).",
+      details: { skipped: true, optional_only_for: "oci_vault", backend: effectiveAuthBackend },
+    }));
+  } else if (skipSubprocesses) {
     checks.push(makeCheck({
       id: "deps.python3",
       category: "dependencies",
@@ -395,53 +426,66 @@ export async function runDoctor({
       message: "Skipped python3 probe because unsafe debug environment is set.",
     }));
   } else {
-    const pyRes = spawn(
-      pythonBin,
-      ["-c", "import sys; print(f'UF_PY_OK {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')"],
-      {
-        env: subEnv,
-        shell: false,
-        encoding: "utf8",
-        timeout: CHECK_TIMEOUT_MS,
-        killSignal: KILL_SIGNAL,
-        stdio: ["ignore", "pipe", "pipe"],
-      }
-    );
-    const pyOut = String(pyRes?.stdout || "").trim();
-    const pyMatch = pyOut.match(/^UF_PY_OK (3\.(\d+)\.\d+)$/);
-    const pyMinor = pyMatch ? Number(pyMatch[2]) : -1;
-    if (pyRes && pyRes.status === 0 && !pyRes.error && pyMatch && pyMinor >= 8) {
-      checks.push(makeCheck({
-        id: "deps.python3",
-        category: "dependencies",
-        status: "ok",
-        message: `Python is available (Python ${pyMatch[1]}).`,
-        details: { binary: pythonBin, version: pyMatch[1] },
-      }));
-    } else if (pyRes && pyRes.status === 0 && !pyRes.error && pyMatch) {
+    let pythonBin = null;
+    let pythonResolveError = null;
+    try {
+      pythonBin = resolveOciPythonBin({ env, runtimeConfig });
+    } catch (err) {
+      pythonResolveError = err;
+    }
+    if (pythonResolveError) {
+      const errorCode = pythonResolveError.code || "RUNTIME_CONFIG_INVALID";
       checks.push(makeCheck({
         id: "deps.python3",
         category: "dependencies",
         status: "warn",
-        message: `Python 3.8+ is required for fetch-items, get-course-updates, and oci_vault (found Python ${pyMatch[1]} at "${pythonBin}"). Read-only CLI commands work without Python.`,
-        details: { binary: pythonBin, version: pyMatch[1] },
-        next_steps: [
-          `Install Python 3.8+: ${pythonInstallHint(platform)}`,
-          "Or configure a Python 3.8+ binary with `university-fetch config set python_bin <path>` (or UNIVERSITY_FETCH_PYTHON).",
-        ],
+        message: `Python 3.8+ is required for the oci_vault auth backend, but the configured OCI Python path is invalid (${errorCode}). Standard CLI/MCP commands (including fetch-items and get-course-updates) work without Python.`,
+        details: { binary: null, available: false, required_for: "oci_vault", error_code: errorCode },
+        next_steps: pythonOciVaultSteps,
       }));
     } else {
-      checks.push(makeCheck({
-        id: "deps.python3",
-        category: "dependencies",
-        status: "warn",
-        message: `Python 3.8+ was not found or failed verification at "${pythonBin}". Read-only CLI commands work without Python; fetch-items, get-course-updates, and oci_vault require Python 3.8+.`,
-        details: { binary: pythonBin },
-        next_steps: [
-          `Install Python 3.8+: ${pythonInstallHint(platform)}`,
-          "Or configure a custom Python 3.8+ binary with `university-fetch config set python_bin <path>` (or UNIVERSITY_FETCH_PYTHON).",
-        ],
-      }));
+      const pyRes = spawn(
+        pythonBin,
+        ["-c", "import sys; print(f'UF_PY_OK {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')"],
+        {
+          env: subEnv,
+          shell: false,
+          encoding: "utf8",
+          timeout: CHECK_TIMEOUT_MS,
+          killSignal: KILL_SIGNAL,
+          stdio: ["ignore", "pipe", "pipe"],
+        }
+      );
+      const pyOut = String(pyRes?.stdout || "").trim();
+      const pyMatch = pyOut.match(/^UF_PY_OK (3\.(\d+)\.\d+)$/);
+      const pyMinor = pyMatch ? Number(pyMatch[2]) : -1;
+      if (pyRes && pyRes.status === 0 && !pyRes.error && pyMatch && pyMinor >= 8) {
+        checks.push(makeCheck({
+          id: "deps.python3",
+          category: "dependencies",
+          status: "ok",
+          message: `Python is available (Python ${pyMatch[1]}; optional, only needed for the oci_vault auth backend).`,
+          details: { binary: pythonBin, version: pyMatch[1], optional_only_for: "oci_vault" },
+        }));
+      } else if (pyRes && pyRes.status === 0 && !pyRes.error && pyMatch) {
+        checks.push(makeCheck({
+          id: "deps.python3",
+          category: "dependencies",
+          status: "warn",
+          message: `Python 3.8+ is required for the oci_vault auth backend (found Python ${pyMatch[1]} at "${pythonBin}"). Standard CLI/MCP commands (including fetch-items and get-course-updates) work without Python.`,
+          details: { binary: pythonBin, available: false, required_for: "oci_vault", version: pyMatch[1] },
+          next_steps: pythonOciVaultSteps,
+        }));
+      } else {
+        checks.push(makeCheck({
+          id: "deps.python3",
+          category: "dependencies",
+          status: "warn",
+          message: `Python 3.8+ is required for the oci_vault auth backend, but it was not found or failed verification at "${pythonBin}". Standard CLI/MCP commands (including fetch-items and get-course-updates) work without Python.`,
+          details: { binary: pythonBin, available: false, required_for: "oci_vault" },
+          next_steps: pythonOciVaultSteps,
+        }));
+      }
     }
   }
 

@@ -104,7 +104,7 @@ test("Medium 3: loadCourseFolderConfig merges user override on top of repo confi
   );
 });
 
-test("High 5-a: fetchItems and commit-ledger refuse unmounted/missing base_dir without creating it and propagate Python stderr", async (t) => {
+test("High 5-a: fetchItems and saveLedger refuse unmounted/missing base_dir without creating it and surface sanitized commit errors", async (t) => {
   const dir = mkTmp(t);
   const missingBase = path.join(dir, "GoogleDrive-unmounted", "materials");
   const manifestPath = path.join(dir, "manifest.json");
@@ -148,7 +148,7 @@ test("High 5-a: fetchItems and commit-ledger refuse unmounted/missing base_dir w
     (err) => err.code === "BASE_DIR_UNAVAILABLE"
   );
 
-  // 2. commit-ledger.py directly refuses missing root and saveLedger propagates Python stderr
+  // 2. src/core/ledger-commit.mjs refuses missing root and saveLedger surfaces the sanitized reason
   const staged = path.join(dir, "staged.txt");
   fs.writeFileSync(staged, "hello");
   const ledger = loadLedger(manifestPath);
@@ -268,7 +268,7 @@ test("High 5-c: fetchItems rejects base_dir mismatch against recorded manifest p
   );
 });
 
-test("Medium 5-b: ENOENT vs unreadable placeholder are distinguished in ledger, commit-ledger, and due body reading", (t) => {
+test("Medium 5-b: ENOENT vs unreadable placeholder are distinguished in ledger, ledger commit, and due body reading", (t) => {
   const dir = mkTmp(t);
   const baseDir = path.join(dir, "base");
   const courseDir = path.join(baseDir, "模擬実習3");
@@ -302,7 +302,7 @@ test("Medium 5-b: ENOENT vs unreadable placeholder are distinguished in ledger, 
     (err) => err.code === "ARTIFACT_READ_ERROR" && err.details?.path === unreadableFile
   );
 
-  // 3. commit-ledger.py matches(): unreadable existing target -> throws LEDGER_COMMIT_ERROR with stderr
+  // 3. ledger-commit matches(): unreadable existing target -> throws LEDGER_COMMIT_ERROR with stderr
   const manifestPath = path.join(dir, "manifest.json");
   const staged = path.join(dir, "staged.md");
   fs.writeFileSync(staged, body);
@@ -504,7 +504,7 @@ test("Pending journal replay guard: mismatched base_dir stops before writing any
   assert.equal(fs.existsSync(oldFileDest), false);
   assert.equal(fs.existsSync(pendingPath), true);
 
-  // 4. Direct saveLedger with mismatched root fails in commit-ledger.py before writing anything
+  // 4. Direct saveLedger with mismatched root fails in the pure Node ledger commit before writing anything
   assert.throws(
     () => saveLedger(loadLedger(manifestPath), { root: newBase }),
     (err) =>

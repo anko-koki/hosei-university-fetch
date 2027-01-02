@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Idempotent cross-platform setup script for university-fetch (macOS / Linux):
-# 1. Verify runtime dependencies (Node.js >= 22.1, npm, qpdf, Python 3.8+ warning, npm packages, Chromium unless --skip-browser)
+# 1. Verify runtime dependencies (Node.js >= 22.1, npm, qpdf, optional Python 3.8+ check for oci_vault, npm packages, Chromium unless --skip-browser)
 # 2. Place global `university-fetch` and `university-fetch-mcp` launcher symlinks into a PATH directory
 # 3. Verify ~/.config/university-fetch config, ledger, and browser profile paths (without overwriting)
 # 4. Check backend-aware auth status via `university-fetch auth-status` (never stores plaintext passwords)
@@ -149,22 +149,34 @@ if [[ "${NODE_MAJOR}" -lt 22 ]] || { [[ "${NODE_MAJOR}" -eq 22 ]] && [[ "${NODE_
 fi
 log_ok "Node.js ${NODE_VERSION} ($(sanitize_display "$(command -v node)"))"
 
-# Resolve the Python interpreter with the same precedence and ~/ expansion as the
-# CLI and doctor (UNIVERSITY_FETCH_PYTHON -> runtime.json python_bin -> python3),
-# evaluated from the caller's working directory.
-PYTHON_BIN="$(node --input-type=module -e '
-  import path from "node:path";
-  import { pathToFileURL } from "node:url";
-  const root = process.argv[1];
-  const rcMod = await import(pathToFileURL(path.join(root, "src/core/runtime-config.mjs")).href);
-  let runtimeConfig = {};
-  try {
-    runtimeConfig = rcMod.loadRuntimeConfig({ env: process.env }).data || {};
-  } catch {
-    runtimeConfig = {};
-  }
-  process.stdout.write(rcMod.resolvePythonBin({ env: process.env, runtimeConfig }));
-' "${PROJECT_ROOT}")"
+# Python is optional for standard CLI/MCP commands; only probe it when the
+# effective credential backend is oci_vault.
+PYTHON_OCI_VAULT_REQUIRED="$(
+  node --input-type=module -e '
+    import path from "node:path";
+    import { pathToFileURL } from "node:url";
+    const root = process.argv[1];
+    const rcMod = await import(pathToFileURL(path.join(root, "src/core/runtime-config.mjs")).href);
+    let runtimeConfig = {};
+    try {
+      runtimeConfig = rcMod.loadRuntimeConfig({ env: process.env }).data || {};
+    } catch {
+      runtimeConfig = {};
+    }
+    let backend = null;
+    try {
+      backend = rcMod.resolveCredentialBackend({ env: process.env, runtimeConfig });
+    } catch {
+      backend =
+        process.env.UNIVERSITY_FETCH_CREDENTIAL_BACKEND ??
+        runtimeConfig?.auth?.backend ??
+        runtimeConfig?.credential_backend;
+    }
+    process.stdout.write(
+      typeof backend === "string" && backend.trim().toLowerCase() === "oci_vault" ? "1" : "0"
+    );
+  ' "${PROJECT_ROOT}" 2>/dev/null || printf '0'
+)"
 
 if ! command -v qpdf >/dev/null 2>&1; then
   log_err "PDF verification requires qpdf ($(qpdf_hint))."
@@ -181,15 +193,70 @@ fi
 QPDF_VERSION="${BASH_REMATCH[2]}"
 log_ok "qpdf ${QPDF_VERSION} ($(sanitize_display "$(command -v qpdf)"))"
 
-if ! command -v "${PYTHON_BIN}" >/dev/null 2>&1; then
-  log_warn "Python 3.8+ was not found ($(sanitize_display "${PYTHON_BIN}") not found). Read-only CLI commands work without Python, but fetch-items, get-course-updates, and oci_vault require Python 3.8+ (install with: $(python_hint), or set UNIVERSITY_FETCH_PYTHON)."
-elif ! PY_CHECK="$("${PYTHON_BIN}" -c "import sys; ok = sys.version_info[0] == 3 and sys.version_info[1] >= 8; print(f'UF_PY_OK {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}' if ok else f'UF_PY_OLD {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')" 2>/dev/null)"; then
-  log_warn "Python 3.8+ failed version verification at $(sanitize_display "${PYTHON_BIN}"). Read-only CLI commands work without Python, but fetch-items, get-course-updates, and oci_vault require Python 3.8+ (install with: $(python_hint), or set UNIVERSITY_FETCH_PYTHON)."
-elif [[ ! "${PY_CHECK}" =~ ^UF_PY_OK\ 3\.([89]|[1-9][0-9]+)\.[0-9]+$ ]]; then
-  log_warn "Python 3.8+ is required for fetch-items, get-course-updates, and oci_vault (version verification failed at $(sanitize_display "${PYTHON_BIN}")). Read-only CLI commands work without Python (install with: $(python_hint), or set UNIVERSITY_FETCH_PYTHON)."
+if [[ "${PYTHON_OCI_VAULT_REQUIRED}" != "1" ]]; then
+  log_info "Python 3.8+ is optional and only required for the oci_vault auth backend; skipping Python probe (all standard CLI/MCP commands including fetch-items and get-course-updates work without Python)."
 else
-  PYTHON_VERSION="Python ${PY_CHECK#UF_PY_OK }"
-  log_ok "${PYTHON_VERSION} ($(sanitize_display "$(command -v "${PYTHON_BIN}")"))"
+  # Resolve the OCI Vault Python interpreter with the same precedence and ~/ expansion as
+  # the CLI and doctor (UNIVERSITY_FETCH_OCI_PYTHON -> runtime.json auth.oci_python ->
+  # python_bin / UNIVERSITY_FETCH_PYTHON -> python3).
+  PYTHON_BIN="$(node --input-type=module -e '
+    import path from "node:path";
+    import { pathToFileURL } from "node:url";
+    const root = process.argv[1];
+    const rcMod = await import(pathToFileURL(path.join(root, "src/core/runtime-config.mjs")).href);
+    let runtimeConfig = {};
+    try {
+      runtimeConfig = rcMod.loadRuntimeConfig({ env: process.env }).data || {};
+    } catch {
+      runtimeConfig = {};
+    }
+    try {
+      process.stdout.write(rcMod.resolveOciPythonBin({ env: process.env, runtimeConfig }));
+    } catch {
+      process.stdout.write("");
+    }
+  ' "${PROJECT_ROOT}")"
+
+  if [[ -z "${PYTHON_BIN}" ]]; then
+    log_warn "Python 3.8+ is required for the configured oci_vault auth backend, but the configured OCI Python interpreter is invalid. Standard CLI/MCP commands (including fetch-items and get-course-updates) work without Python (install with: $(python_hint), or set UNIVERSITY_FETCH_OCI_PYTHON / UNIVERSITY_FETCH_PYTHON)."
+  elif ! command -v "${PYTHON_BIN}" >/dev/null 2>&1; then
+    log_warn "Python 3.8+ is required for the configured oci_vault auth backend. Python was not found at $(sanitize_display "${PYTHON_BIN}"). Standard CLI/MCP commands (including fetch-items and get-course-updates) work without Python (install with: $(python_hint), or set UNIVERSITY_FETCH_OCI_PYTHON / UNIVERSITY_FETCH_PYTHON)."
+  else
+    PYTHON_PROBE="$(
+      node --input-type=module -e '
+        import path from "node:path";
+        import { pathToFileURL } from "node:url";
+        import { spawnSync } from "node:child_process";
+        const root = process.argv[1];
+        const pythonBin = process.argv[2];
+        const { buildMinimalSubprocessEnv } = await import(
+          pathToFileURL(path.join(root, "src/core/runtime-config.mjs")).href
+        );
+        const probe = "import sys; ok = sys.version_info[0] == 3 and sys.version_info[1] >= 8; print(f\"UF_PY_OK {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}\" if ok else f\"UF_PY_OLD {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}\")";
+        const res = spawnSync(pythonBin, ["-c", probe], {
+          encoding: "utf8",
+          timeout: 5000,
+          env: buildMinimalSubprocessEnv(process.env),
+          stdio: ["ignore", "pipe", "ignore"],
+        });
+        const out = String(res.stdout || "").trim();
+        const match = out.match(/^UF_PY_(OK|OLD) (3\.(\d+)\.\d+)$/);
+        if (res.status === 0 && !res.error && match && match[1] === "OK") {
+          process.stdout.write("UF_PY_OK " + match[2]);
+        } else if (res.status === 0 && !res.error && match && match[1] === "OLD") {
+          process.stdout.write("UF_PY_OLD " + match[2]);
+        } else {
+          process.stdout.write("UF_PY_ERROR");
+        }
+      ' "${PROJECT_ROOT}" "${PYTHON_BIN}" 2>/dev/null || printf 'UF_PY_ERROR'
+    )"
+    if [[ ! "${PYTHON_PROBE}" =~ ^UF_PY_OK\ 3\.([89]|[1-9][0-9]+)\.[0-9]+$ ]]; then
+      log_warn "Python 3.8+ version verification failed at $(sanitize_display "${PYTHON_BIN}") (required for the configured oci_vault auth backend). Standard CLI/MCP commands (including fetch-items and get-course-updates) work without Python (install with: $(python_hint), or set UNIVERSITY_FETCH_OCI_PYTHON / UNIVERSITY_FETCH_PYTHON)."
+    else
+      PYTHON_VERSION="Python ${PYTHON_PROBE#UF_PY_OK }"
+      log_ok "${PYTHON_VERSION} ($(sanitize_display "$(command -v "${PYTHON_BIN}")"))"
+    fi
+  fi
 fi
 
 if ! command -v npm >/dev/null 2>&1; then

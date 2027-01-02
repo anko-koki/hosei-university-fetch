@@ -9,6 +9,72 @@ Codex などの CLI エージェントは MCP サーバーを起動せず CLI �
 > **非公式ツールに関する免責**
 > 本ツールは非公式の個人開発ソフトウェアであり、法政大学および各システム提供元とは一切関係ありません。利用は自己責任とし、法政大学および各システムの利用規約・ガイドラインを遵守してください。
 
+## クイックスタート（最短 3 ステップ）
+
+1. **セットアップ**: リポジトリのルートで `npm run setup`（または `./scripts/install.sh`）を実行します。認証不要のコマンドだけ使う場合は `./scripts/install.sh --skip-browser` で Playwright Chromium の導入を省略できます。
+2. **初期設定と環境診断**: `university-fetch init --pretty` の後、`university-fetch doctor --pretty` で依存・設定・保存先を確認します。
+3. **使い始める**: 検索・台帳検査などの認証不要コマンドはそのまま実行できます。認証が必要な LMS 操作（WebClass / Hoppii / CIS Moodle）の前にだけ `university-fetch login --pretty` を実行し、ログイン後の専用 CDP ブラウザは MCP の `pipe` 引き継ぎまたは `university-fetch browser-stop` まで残します。
+
+```bash
+# 最短の流れ（セットアップ後に実行）
+university-fetch init --pretty
+university-fetch doctor --pretty
+university-fetch login --pretty   # 認証が必要な LMS 操作の前だけ
+university-fetch brief --pretty   # 毎朝のまとめ（要ログイン）
+```
+
+## やりたいこと別コマンド早見表
+
+| やりたいこと | コマンド例 | ログイン | 備考 |
+| --- | --- | --- | --- |
+| 毎朝のまとめ（時間割・締切・未読 Hoppii・学部お知らせ） | `university-fetch brief --pretty` | 要（`--include faculty_news` など認証不要の範囲は不要） | 読み取り専用・Hoppii 既読化ゼロ |
+| 新着差分の確認 | `university-fetch get-course-updates --source all --pretty` | 要（`site` のみは不要） | 例外: ローカル基準スナップショットを保存・更新 |
+| 講義資料の取得 | `university-fetch resolve-items ...` → `university-fetch fetch-items --input -` | 要（`site` のみは不要） | 例外: ローカル保存・台帳更新。`--dry-run` で予定確認可 |
+| 台帳と記録ファイルの整合検査 | `university-fetch ledger-check --verify-hash --pretty` | 不要 | 読み取り専用・完全オフライン |
+| 取得済み資料の検索 | `university-fetch search-materials --query "Sample" --pretty` | 不要 | ローカル台帳のメタデータのみ（PDF 本文は検索しない） |
+| シラバス検索・詳細 | `university-fetch search-syllabus --query "線形代数" --pretty` / `university-fetch get-syllabus-info --course C0103 --pretty` | 不要 | 読み取り専用・公開 Web シラバス |
+| 図書館 OPAC 検索・詳細 | `university-fetch search-opac --query "Python" --pretty` / `university-fetch get-opac-item --bibid 1234567890 --pretty` | 不要 | 読み取り専用（予約・貸出延長・ILL なし） |
+| 学部お知らせ | `university-fetch list-faculty-news --faculty "理工学部" --pretty` | 不要 | 詳細は `get-faculty-news-item` |
+| 時間割・締切 | `university-fetch get-timetable --pretty` / `university-fetch get-due-items --days 7 --pretty` | 時間割は WebClass 利用時に要、締切は WebClass / Moodle 利用時に要（`site` のみは不要） | 読み取り専用 |
+| 環境診断・仕様確認 | `university-fetch doctor --pretty` / `university-fetch schema --pretty` | 不要 | 仕様は機械可読 JSON で取得 |
+
+## 目次
+
+- はじめに
+  - [クイックスタート（最短 3 ステップ）](#クイックスタート最短-3-ステップ)
+  - [やりたいこと別コマンド早見表](#やりたいこと別コマンド早見表)
+  - [実行形態](#実行形態)
+  - [機能構成（全 21 ツール・7 系統）](#機能構成全-21-ツール7-系統)
+  - [教材の取り扱い](#教材の取り扱い)
+  - [読み取り専用の安全境界（と明示的な例外 3 点）](#読み取り専用の安全境界と明示的な例外-3-点)
+  - [対応範囲（全学部共通 vs 情報科学部向け）](#対応範囲全学部共通-vs-情報科学部向け)
+  - [Gmail 連携について](#gmail-連携について)
+  - [対応 OS](#対応-os)
+- セットアップと認証
+  - [セットアップ手順](#セットアップ手順)
+  - [認証情報の扱い](#認証情報の扱い)
+  - [VPN ヘルパーと CIS Moodle 接続](#vpn-ヘルパーと-cis-moodle-接続)
+- コマンド・リファレンス
+  - [3層資料取得コマンド（CLI）](#3層資料取得コマンドcli)
+  - [優先度高オプション（絞り込み・安全確認）](#優先度高オプション絞り込み安全確認)
+  - [締切・時間割・タスク差分](#締切時間割タスク差分)
+  - [取得済み資料の検索](#取得済み資料の検索)
+  - [シラバス検索・詳細（CLI）](#シラバス検索詳細cli)
+  - [図書館 OPAC 検索・詳細（CLI）](#図書館-opac-検索詳細cli)
+  - [学部お知らせ（CLI）](#学部お知らせcli)
+  - [MCP サーバー不要での利用（Codex などの CLI エージェント向け）](#mcp-サーバー不要での利用codex-などの-cli-エージェント向け)
+  - [コマンド仕様の自己探索（schema）](#コマンド仕様の自己探索schema)
+  - [科目一覧の差分](#科目一覧の差分)
+  - [Hoppii ポータル（メッセージ・Web掲示板）](#hoppii-ポータルメッセージweb掲示板)
+  - [台帳記録ファイルの検証（ledger-check・ログイン不要・完全オフライン）](#台帳記録ファイルの検証ledger-checkログイン不要完全オフライン)
+  - [統合サマリー（brief）](#統合サマリーbrief)
+  - [自己案内 next_steps と followup_hints（runtime.json）](#自己案内-next_steps-と-followup_hintsruntimejson)
+  - [MCP サーバー設定](#mcp-サーバー設定)
+  - [MCP 全 21 ツール ↔ CLI コマンド完全対応表](#mcp-全-21-ツール--cli-コマンド完全対応表)
+- 開発
+  - [テスト](#テスト)
+  - [ライセンス](#ライセンス)
+
 ## 実行形態
 
 本ツールは、**各利用者が自分の法政大学アカウントを使用し、自分の PC（ローカル端末）上でローカル CLI / ローカル MCP サーバーとして立てて使う**前提で設計されています。共有サーバーや代理収集サービスではなく、ローカル端末上で各自のアカウント・保存先を使用する前提です。
@@ -74,17 +140,17 @@ Gmail 連携は意図的に `university-fetch` に組み込んでいません。
 - **Node.js >= 22.1**（`22.1.0` 以上。`URL.parse` を使用するため Node.js 22.1.0 以上が必要）
 - **qpdf**（PDF ページツリー検証に使用）
 - **lsof** と **ps**（`procps`。専用 Chromium ブラウザの所有権確認に使用。Linux では `sudo apt-get install -y lsof procps` で導入できる `lsof` と `procps` パッケージが必要。macOS は標準の `/usr/sbin/lsof` と `/bin/ps` を使用）
-- **Python 3.8+** の `python3`（読み取り専用の CLI コマンドは Python なしでも動作します。`fetch-items`・`get-course-updates`・`oci_vault` を使う場合に必要。`UNIVERSITY_FETCH_PYTHON` または `runtime.json` の `python_bin` で変更可能）
+- **Python 3.8+**（任意）: 読み取り専用の CLI/MCP や `fetch-items`・`get-course-updates` を含む全 21 ツールは Python なしで動作します。任意の `oci_vault` 認証バックエンドを利用する場合のみ必要です。`oci_vault` 用の Python は `UNIVERSITY_FETCH_OCI_PYTHON` または `runtime.json` の `auth.oci_python` を優先し（汎用の `UNIVERSITY_FETCH_PYTHON` / `python_bin` より優先、`~/` 展開対応）、未指定時は汎用の `UNIVERSITY_FETCH_PYTHON` または `runtime.json` の `python_bin` を使用します。
 - **Playwright Chromium**（`./scripts/install.sh` で既定インストール。`search-opac`・`search-syllabus`・`list-faculty-news`・`search-materials`・`site` など認証不要の CLI コマンドのみ使う場合は不要で、`./scripts/install.sh --skip-browser` でインストールを省略可能。後から `npx playwright install chromium` で追加可能。LMS ブラウザ操作（`login`・WebClass・Moodle・Hoppii）には Playwright Chromium が必要です）
 - **libsecret-tools**（任意: Linux の `secret_service` 認証バックエンドで `auth-set` / `auth-clear` を使用する場合に必要。`sudo apt-get install -y libsecret-tools` で導入）
 - macOS の `keychain` 認証バックエンドは標準の `/usr/bin/security` のみを使用するため、Swift ツールチェーンや Xcode Command Line Tools は不要です。
 
 ```bash
 # macOS
-brew install qpdf python3 lsof
+brew install qpdf lsof
 
 # Linux (Debian/Ubuntu)
-sudo apt-get install -y qpdf python3 lsof procps
+sudo apt-get install -y qpdf lsof procps
 ```
 
 Linux / WSL2 では、Playwright Chromium の実行に必要な OS 共有ライブラリを Debian/Ubuntu などの対応ディストリビューションで導入してください。
@@ -106,7 +172,7 @@ npm run setup
 ./scripts/install.sh --skip-browser
 ```
 
-セットアップスクリプトは Node.js >= 22.1 / qpdf を確認し、Python 3.8+ が見つからない場合は警告のみを表示して続行します（読み取り専用の CLI コマンドは Python なしでも動作しますが、`fetch-items`・`get-course-updates`・`oci_vault` には Python 3.8+ が必要です）。Playwright Chromium は既定でインストール・確認されますが、`--skip-browser` を指定すると省略できます（`lsof` と `ps` が見つからない場合は警告と導入コマンドを表示）。グローバルランチャー `university-fetch` を配置します（macOS では書き込み可能かつ PATH に含まれる `/opt/homebrew/bin` や `/usr/local/bin`、それ以外および Linux では `~/.local/bin` に配置。`--bin-dir <dir>` または `UNIVERSITY_FETCH_BIN_DIR` で変更可能）。再実行しても既存の設定・台帳・ブラウザプロファイル・資格情報は破壊されません。
+セットアップスクリプトは Node.js >= 22.1 / qpdf を確認し、Python 3.8+ は任意の `oci_vault` 利用時のみ必要です（未導入でもそのまま利用可能）。Python 3.8+ を使う場合、`oci_vault` 用は `UNIVERSITY_FETCH_OCI_PYTHON` または `runtime.json` の `auth.oci_python` を優先し（汎用の `UNIVERSITY_FETCH_PYTHON` / `python_bin` より優先、`~/` 展開対応）、未指定時は汎用の `UNIVERSITY_FETCH_PYTHON` または `runtime.json` の `python_bin` を使用します。Playwright Chromium は既定でインストール・確認されますが、`--skip-browser` を指定すると省略できます（`lsof` と `ps` が見つからない場合は警告と導入コマンドを表示）。グローバルランチャー `university-fetch` を配置します（macOS では書き込み可能かつ PATH に含まれる `/opt/homebrew/bin` や `/usr/local/bin`、それ以外および Linux では `~/.local/bin` に配置。`--bin-dir <dir>` または `UNIVERSITY_FETCH_BIN_DIR` で変更可能）。再実行しても既存の設定・台帳・ブラウザプロファイル・資格情報は破壊されません。
 
 ### 3. 初期設定・環境診断・初回ログイン
 
@@ -202,6 +268,8 @@ CLI ワークフローでは `browser.transport` を変更せず、既定の `cd
 # 現在の認証バックエンドと状態を確認
 university-fetch auth-status --pretty
 ```
+
+### 認証バックエンドの切り替えと資格情報の登録（`auth-set`）
 
 非対話 `init --yes --backend none` 等で `auth.backend` が `none` になっている場合、`auth-set` で資格情報を登録する前に利用するバックエンドへ切り替えてください。`keychain`（macOS）は保存・取得の両方で標準の `/usr/bin/security` を使用します（Swift ツールチェーンや Xcode Command Line Tools は `auth-set` / `auth-clear` に不要です）。`secret_service`（Linux の Secret Service 利用可能環境）は `libsecret-tools`（`secret-tool`）が必要です。`auth.backend` が `none` のまま手動ログインのみで運用する場合は `auth-set` は不要です。
 
@@ -596,7 +664,7 @@ university-fetch brief --exclude faculty_news --news-max-items 10 --hoppii-limit
 | 18 | `list_hoppii_items` | `list-hoppii-items` | 要 | 読み取り専用（既読化しない） |
 | 19 | `get_hoppii_item` | `get-hoppii-item` | 要 | 例外: 詳細取得に伴い対象が既読化される場合あり（`read_state_changed` 等で開示） |
 | 20 | `ledger_check` | `ledger-check` | 不要 | 読み取り専用（ログイン不要・完全オフライン。台帳記録ファイルの存在・サイズ・任意の SHA-256 ハッシュを確認） |
-| 21 | `brief` | `brief` | 要 | 読み取り専用（Hoppii 既読化ゼロ。時間割・締切・未読 Hoppii・学部お知らせの統合サマリー） |
+| 21 | `brief` | `brief` | 既定では要（認証不要セクションのみなら不要） | 読み取り専用（Hoppii 既読化ゼロ。時間割・締切・未読 Hoppii・学部お知らせの統合サマリー） |
 
 ## テスト
 

@@ -3,8 +3,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { buildPythonSubprocessEnv, resolvePythonBin } from "./runtime-config.mjs";
+import { buildPythonSubprocessEnv } from "./runtime-config.mjs";
 import { assertNoChildProcessDebug } from "./keychain.mjs";
+import { inspectZipArchiveBuffer } from "./zip.mjs";
 
 const LOGIN_OR_ERROR_HTML_PATTERNS = [
   /idp\.hosei\.ac\.jp/i,
@@ -229,82 +230,23 @@ export function inspectZipBuffer(buffer, { expectedMime = "", pythonBin, env, ru
     return invalid("Missing ZIP end-of-central-directory record");
   }
   const requiredEntries = OOXML_REQUIRED_ENTRIES[expectedMime] || [];
+  // pythonBin, env, and runtimeConfig remain accepted for signature compatibility only.
+  void pythonBin;
+  void runtimeConfig;
   assertNoChildProcessDebug(env);
-  const resolvedPythonBin = resolvePythonBin({ pythonBin, env, runtimeConfig });
-  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "uf-zipchk-"));
+  let result;
   try {
-    const file = path.join(temp, "archive.zip");
-    fs.writeFileSync(file, buffer, { mode: 0o600 });
-    const pyScript = [
-      "import json, sys, zipfile, zlib",
-      "required = json.loads(sys.argv[2])",
-      "try:",
-      "    with zipfile.ZipFile(sys.argv[1], 'r') as zf:",
-      "        bad = zf.testzip()",
-      "        if bad is not None:",
-      "            sys.stderr.write('UF_ZIP_INVALID: corrupt_member')",
-      "            sys.exit(2)",
-      "        if required:",
-      "            names = set(zf.namelist())",
-      "            missing = [entry for entry in required if entry not in names]",
-      "            if missing:",
-      "                sys.stderr.write('UF_ZIP_INVALID: missing_ooxml_entries')",
-      "                sys.exit(2)",
-      "except (zipfile.BadZipFile, zlib.error, RuntimeError):",
-      "    sys.stderr.write('UF_ZIP_INVALID: bad_zip')",
-      "    sys.exit(2)",
-      "except OSError:",
-      "    sys.stderr.write('UF_ZIP_OSERROR: io_error')",
-      "    sys.exit(3)",
-      "sys.stdout.write('UF_ZIP_OK')",
-    ].join("\n");
-    const result = spawnSync(resolvedPythonBin, ["-c", pyScript, file, JSON.stringify(requiredEntries)], {
-      encoding: "utf8",
-      timeout: 15000,
-      maxBuffer: 1024 * 1024,
-      env: buildPythonSubprocessEnv(env),
-    });
-    if (result.error) {
-      const code = ["ENOENT", "EACCES", "EPERM"].includes(result.error.code)
-        ? "PYTHON_UNAVAILABLE"
-        : "VERIFICATION_FAILED";
-      return invalid("Python interpreter is unavailable for ZIP integrity verification.", {
-        infraError: true,
-        code,
-      });
-    }
-    if (result.signal) {
-      return invalid("ZIP integrity verification was interrupted or timed out.", {
-        infraError: true,
-        code: "VERIFICATION_FAILED",
-      });
-    }
-    if (result.status !== 0) {
-      const stderrText = String(result.stderr || "");
-      if (result.status === 2 && stderrText.startsWith("UF_ZIP_INVALID:")) {
-        return invalid("ZIP/OOXML archive failed structural integrity verification.");
-      }
-      if (result.status === 3 && stderrText.startsWith("UF_ZIP_OSERROR:")) {
-        return invalid("ZIP integrity verification encountered a filesystem error.", {
-          infraError: true,
-          code: "VERIFICATION_FAILED",
-        });
-      }
-      return invalid("ZIP integrity verification failed due to an interpreter or runtime error.", {
-        infraError: true,
-        code: "VERIFICATION_FAILED",
-      });
-    }
-    if (String(result.stdout || "").trim() !== "UF_ZIP_OK") {
-      return invalid("ZIP integrity verification did not confirm completion.", {
-        infraError: true,
-        code: "VERIFICATION_FAILED",
-      });
-    }
-    return { valid: true, reason: null, infraError: false, code: null };
-  } finally {
-    fs.rmSync(temp, { recursive: true, force: true });
+    result = inspectZipArchiveBuffer(buffer, { requiredEntries });
+  } catch {
+    return invalid("ZIP/OOXML archive failed structural integrity verification.");
   }
+  if (!result.valid) {
+    return invalid(
+      result.reason || "ZIP/OOXML archive failed structural integrity verification.",
+      { infraError: false, code: "CORRUPT_ZIP" }
+    );
+  }
+  return { valid: true, reason: null, infraError: false, code: null };
 }
 
 export function inspectPdfBuffer(buffer, { env } = {}) {

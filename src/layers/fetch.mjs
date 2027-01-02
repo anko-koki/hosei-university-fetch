@@ -1,12 +1,10 @@
 import { normalizeUrl } from "../core/id.mjs";
 import { operationAudit } from "../core/audit.mjs";
 import os from "node:os";
-import { fileURLToPath } from "node:url";
 import { redactText } from "../core/redact.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
 import { performance } from "node:perf_hooks";
 import { DedicatedBrowser } from "../browser/context.mjs";
 import {
@@ -31,9 +29,10 @@ import {
 } from "../core/config.mjs";
 import { resolveSessionSubfolder } from "../core/session.mjs";
 import { isRepoConfigPath } from "../core/path-guard.mjs";
-import { buildPythonSubprocessEnv, expandHomePath, resolvePythonBin } from "../core/runtime-config.mjs";
+import { expandHomePath, resolvePythonBin } from "../core/runtime-config.mjs";
 import { assertNoChildProcessDebug, formatSessionRequiredGuidance } from "../core/keychain.mjs";
 import { verifyDownloadedBuffer, detectMagicMime } from "../core/verify.mjs";
+import { extractZipArchiveSafely } from "../core/zip.mjs";
 import { mapWithConcurrency } from "../core/concurrency.mjs";
 import { MOODLE_HOST, prepareSources, withMoodleVpnFallback } from "../core/vpn.mjs";
 import { sanitizeFilename } from "./resolve.mjs";
@@ -116,26 +115,21 @@ export function extractZipSafely(zipPath, targetDir, options = {}) {
     throw new UniversityFetchError("ZIP_EXTRACT_ERROR", "Invalid archive destination");
   }
   assertNoChildProcessDebug(options.env);
-  const pythonBin = resolvePythonBin(options);
+  // pythonBin remains validated for legacy option compatibility; extraction is pure Node.js.
+  resolvePythonBin(options);
   const stage = fs.mkdtempSync(path.join(parent, ".unpack-"));
   try {
-    let extractOut;
     try {
-      extractOut = execFileSync(pythonBin, [fileURLToPath(new URL("../../scripts/extract-zip.py", import.meta.url)), zipPath, stage],
-        { encoding: "utf8", timeout: 60000, stdio: ["ignore", "pipe", "ignore"], env: buildPythonSubprocessEnv(options.env) });
+      extractZipArchiveSafely(zipPath, stage, {
+        maxEntries: options.maxEntries,
+        maxTotalUncompressedBytes: options.maxTotalUncompressedBytes,
+      });
     } catch (err) {
-      const reason =
-        err?.code === "ENOENT" || err?.code === "EACCES" || err?.code === "EPERM"
-          ? "python_unavailable"
-          : err?.code === "ETIMEDOUT"
-            ? "timeout"
-            : err?.signal || err?.killed
-              ? "interrupted"
-              : "extract_failed";
-      throw new UniversityFetchError("ZIP_EXTRACT_ERROR", "Failed to extract ZIP archive.", { reason });
-    }
-    if (String(extractOut || "").trim() !== "UF_EXTRACT_OK") {
-      throw new UniversityFetchError("ZIP_EXTRACT_ERROR", "Failed to extract ZIP archive.", { reason: "unconfirmed_extract" });
+      const safeReason =
+        typeof err?.reason === "string" && /^[a-z][a-z0-9_]*$/.test(err.reason)
+          ? err.reason
+          : "extract_failed";
+      throw new UniversityFetchError("ZIP_EXTRACT_ERROR", "Failed to extract ZIP archive.", { reason: safeReason });
     }
     // Never merge into (or replace) an existing directory.
     const dest = fs.existsSync(targetDir) ? fs.mkdtempSync(targetDir + "-") : targetDir;

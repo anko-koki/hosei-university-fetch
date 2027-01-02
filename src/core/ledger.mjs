@@ -1,14 +1,15 @@
-import { execFileSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import crypto from "node:crypto";
 import { normalizeUrl } from "./id.mjs";
+import { commitLedgerTransaction } from "./ledger-commit.mjs";
 import { redactText } from "./redact.mjs";
 import { UniversityFetchError } from "./schema.mjs";
-import { buildPythonSubprocessEnv, expandHomePath, resolveConfigDir, resolvePythonBin } from "./runtime-config.mjs";
+import { expandHomePath, resolveConfigDir } from "./runtime-config.mjs";
 import { assertNoChildProcessDebug } from "./keychain.mjs";
 import { isRepoConfigPath } from "./path-guard.mjs";
 import fs from "node:fs";
 import path from "node:path";
+
+export { commitLedgerTransaction } from "./ledger-commit.mjs";
 
 export function resolveManifestPath(env = process.env) {
   return env.UNIVERSITY_FETCH_MANIFEST_PATH
@@ -234,123 +235,27 @@ export function recordFetchedItem(
 export function saveLedger(ledger, publication = {}, options = {}) {
   assertNoChildProcessDebug(options.env);
   const targetPath = ledger.path || resolveManifestPath(options.env);
-  const lockPath = path.resolve(`${targetPath}.lock`);
-  if (isRepoConfigPath(path.resolve(targetPath)) || isRepoConfigPath(lockPath)) {
+  const resolvedTarget = path.resolve(targetPath);
+  const lockPath = `${resolvedTarget}.lock`;
+  if (isRepoConfigPath(resolvedTarget) || isRepoConfigPath(lockPath)) {
     throw new UniversityFetchError(
       "INVALID_ARGUMENT",
       "CONFIG_PATH_PROTECTED: Refusing to modify repository config/ manifest files or lock files."
     );
   }
-  const dir = path.dirname(targetPath);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   if (ledger.warning) throw new Error("Cannot update unreadable manifest");
-  const entries = Object.fromEntries(ledger.pending || []);
-  const pythonBin = resolvePythonBin(options);
-  let committed;
+  const entries = structuredClone(Object.fromEntries(ledger.pending || []));
+  const delta = {
+    entries,
+    previous: structuredClone(Object.fromEntries(ledger.previous ?? [])),
+    updated_at: new Date().toISOString(),
+    ...publication,
+  };
+  const parsedCommitted = commitLedgerTransaction(resolvedTarget, delta, options);
   try {
-    committed = execFileSync(pythonBin, [fileURLToPath(new URL("../../scripts/commit-ledger.py", import.meta.url)), targetPath], {
-      input: JSON.stringify({ entries, previous: Object.fromEntries(ledger.previous ?? []),
-        updated_at: new Date().toISOString(), ...publication }),
-      encoding: "utf8", maxBuffer: 32 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"],
-      env: buildPythonSubprocessEnv(options.env),
-    });
-  } catch (err) {
-    if (err?.status === 3) {
-      throw new UniversityFetchError("LEDGER_CONFLICT", "Another fetch updated this item. Retry with the current ledger.");
+    if (!isPlainObject(parsedCommitted)) {
+      throw new Error("Malformed committed entries");
     }
-    if (err?.status === 4) {
-      throw new UniversityFetchError(
-        "BASE_DIR_MISMATCH",
-        "Resolved base_dir does not match recorded manifest artifact path."
-      );
-    }
-    const pendingPath = targetPath + ".pending";
-    const hasPending = fs.existsSync(pendingPath);
-    if (err?.code === "ENOENT" || err?.code === "EACCES" || err?.code === "EPERM") {
-      throw new UniversityFetchError(
-        "LEDGER_COMMIT_ERROR",
-        "Failed to commit ledger because the Python helper could not be executed.",
-        {
-          reason: "python_unavailable",
-          pending_exists: hasPending,
-          status: null,
-        }
-      );
-    }
-    if (err?.code === "ETIMEDOUT" || err?.killed === true || Boolean(err?.signal)) {
-      throw new UniversityFetchError(
-        "LEDGER_COMMIT_ERROR",
-        "Failed to commit ledger because the Python helper timed out or was interrupted.",
-        {
-          reason: err?.code === "ETIMEDOUT" ? "timeout" : "interrupted",
-          pending_exists: hasPending,
-          status: null,
-        }
-      );
-    }
-    const stderr = (err?.stderr ? String(err.stderr) : "").trim();
-    const knownErrors = [
-      [/Destination base_dir does not exist/i, "Destination base_dir does not exist"],
-      [/Pending journal root/i, "Pending journal root does not match expected base_dir"],
-      [/Cannot read existing file/i, "Cannot read existing file"],
-      [/PermissionError|Permission denied/i, "Permission denied"],
-      [/exceeds maximum safe path length/i, "path length limit exceeded"],
-      [/Invalid manifest entry/i, "Invalid manifest entry"],
-      [/Unsupported manifest format/i, "Unsupported manifest format"],
-    ];
-    const matched = knownErrors.find(([pattern]) => pattern.test(stderr));
-    if (matched) {
-      const sanitizedReason = matched[1];
-      const pendingNotice = hasPending ? " Pending journal remains on disk." : "";
-      throw new UniversityFetchError(
-        "LEDGER_COMMIT_ERROR",
-        `Failed to commit ledger: ${sanitizedReason}.${pendingNotice}`,
-        {
-          stderr: sanitizedReason,
-          pending_exists: hasPending,
-          status: err?.status ?? null,
-        }
-      );
-    }
-    const pendingNotice = hasPending ? " Pending journal remains on disk." : "";
-    throw new UniversityFetchError(
-      "LEDGER_COMMIT_ERROR",
-      `Failed to commit ledger due to a Python helper failure.${pendingNotice}`,
-      {
-        reason: "helper_failed",
-        pending_exists: hasPending,
-        status: err?.status ?? null,
-      }
-    );
-  }
-  let parsedCommitted;
-  try {
-    parsedCommitted = JSON.parse(committed);
-  } catch {
-    const hasPending = fs.existsSync(targetPath + ".pending");
-    throw new UniversityFetchError(
-      "LEDGER_COMMIT_ERROR",
-      `Failed to commit ledger due to malformed Python helper output.${hasPending ? " Pending journal remains on disk." : ""}`,
-      {
-        reason: "malformed_helper_output",
-        pending_exists: hasPending,
-        status: 0,
-      }
-    );
-  }
-  if (!isPlainObject(parsedCommitted)) {
-    const hasPending = fs.existsSync(targetPath + ".pending");
-    throw new UniversityFetchError(
-      "LEDGER_COMMIT_ERROR",
-      `Failed to commit ledger due to unexpected Python helper output.${hasPending ? " Pending journal remains on disk." : ""}`,
-      {
-        reason: "malformed_helper_output",
-        pending_exists: hasPending,
-        status: 0,
-      }
-    );
-  }
-  try {
     validateLedgerEntries(parsedCommitted);
     for (const [itemId, submitted] of Object.entries(entries)) {
       if (!Object.hasOwn(parsedCommitted, itemId)) {
@@ -369,18 +274,18 @@ export function saveLedger(ledger, publication = {}, options = {}) {
       }
     }
   } catch {
-    const hasPending = fs.existsSync(targetPath + ".pending");
+    const hasPending = fs.existsSync(`${resolvedTarget}.pending`);
     throw new UniversityFetchError(
       "LEDGER_COMMIT_ERROR",
-      `Failed to commit ledger due to malformed Python helper output.${hasPending ? " Pending journal remains on disk." : ""}`,
+      `Failed to commit ledger due to malformed commit output.${hasPending ? " Pending journal remains on disk." : ""}`,
       {
-        reason: "malformed_helper_output",
+        reason: "malformed_commit_output",
         pending_exists: hasPending,
-        status: 0,
       }
     );
   }
-  Object.assign(ledger.entries, parsedCommitted);
+  const committedEntries = structuredClone(parsedCommitted);
+  Object.assign(ledger.entries, committedEntries);
   ledger.pending?.clear();
   ledger.previous?.clear();
   ledger.exists = true;

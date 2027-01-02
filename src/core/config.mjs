@@ -632,7 +632,7 @@ export function validatePendingJournalStructure(manifestPath) {
     if (!isPlainJsonObject(spec)) {
       throwInvalidPendingTransaction("Pending journal file record must be an object.");
     }
-    // commit-ledger.py stages files under decimal slot names ("0", "1", ...).
+    // src/core/ledger-commit.mjs stages files under decimal slot names ("0", "1", ...).
     if (typeof spec.src !== "string" || !/^\d+$/.test(spec.src)) {
       throwInvalidPendingTransaction(
         "Pending journal file record src must be a staged numeric filename without path separators or control characters."
